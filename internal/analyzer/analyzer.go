@@ -541,7 +541,7 @@ func analyzeDDL(input Input, result *Result) {
 	natural := result.Classification
 	if unsafeFn == "" {
 		result.Classification = applyRequestedAlgorithmLock(natural, input.Parsed, input.Meta)
-		if result.Classification.Algorithm != natural.Algorithm {
+		if result.Classification.Algorithm != natural.Algorithm || result.Classification.Lock != natural.Lock {
 			alignRequestedSubOps(result.Classification, input.Parsed.SubOperations, result.SubOpResults, input.Meta)
 		}
 	}
@@ -641,7 +641,7 @@ func analyzeDDL(input Input, result *Result) {
 	}
 
 	// A needless ALGORITHM= request: say first that removing it is the cheapest fix.
-	if result.Classification.Algorithm != natural.Algorithm && unsafeFn == "" {
+	if result.Classification.Algorithm != natural.Algorithm && unsafeFn == "" && result.Recommendation != "" {
 		result.Recommendation = fmt.Sprintf("Remove ALGORITHM=%s: without it this runs ALGORITHM=%s. As written: %s",
 			result.Classification.Algorithm, natural.Algorithm, result.Recommendation)
 	}
@@ -979,6 +979,10 @@ func alignRequestedSubOps(runs DDLClassification, subOps []parser.SubOperation, 
 	for i := range results {
 		c := &results[i].Classification
 		if algorithmCost(string(c.Algorithm)) >= algorithmCost(string(runs.Algorithm)) {
+			// Same (or stronger) algorithm: only a stricter requested lock applies.
+			if c.Algorithm != AlgoInstant && lockCost(string(runs.Lock)) > lockCost(string(c.Lock)) {
+				c.Lock = runs.Lock
+			}
 			continue
 		}
 		c.Algorithm = runs.Algorithm
@@ -1077,13 +1081,16 @@ func checkRequestedAlgorithmLock(parsed *parser.ParsedSQL, c DDLClassification, 
 	if req := lockCost(parsed.RequestedLock); req >= 0 {
 		supported := lockCost(string(result.Classification.Lock))
 		if supported >= 0 && req < supported {
-			required := result.Classification.Lock
-			if required == LockNone {
-				required = c.Lock
-			}
 			result.Warnings = append(result.Warnings, fmt.Sprintf(
 				"Requested LOCK=%s is not supported for this operation as written (ALGORITHM=%s requires LOCK=%s). MySQL will reject this statement.",
-				strings.ToUpper(parsed.RequestedLock), result.Classification.Algorithm, required,
+				strings.ToUpper(parsed.RequestedLock), result.Classification.Algorithm, result.Classification.Lock,
+			))
+		}
+		// A stricter lock than the operation needs is honored by MySQL: say it can be dropped.
+		if natural := lockCost(string(c.Lock)); c.Algorithm != AlgoInstant && natural >= 0 && req > natural && supported >= 0 && req <= supported {
+			result.Warnings = append(result.Warnings, fmt.Sprintf(
+				"Requested LOCK=%s blocks more than necessary: this operation supports LOCK=%s.",
+				strings.ToUpper(parsed.RequestedLock), c.Lock,
 			))
 		}
 	}

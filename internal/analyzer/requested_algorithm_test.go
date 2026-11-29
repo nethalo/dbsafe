@@ -46,8 +46,8 @@ func TestRequestedAlgorithmLock_DescribesWhatRuns(t *testing.T) {
 		{"ALTER TABLE test ADD COLUMN n INT, ALGORITHM=COPY", AlgoCopy, LockShared, true, "more expensive", "ALGORITHM=INSTANT"},
 		{"ALTER TABLE test ADD COLUMN n INT, ALGORITHM=COPY, LOCK=EXCLUSIVE", AlgoCopy, LockExclusive, true, "more expensive", ""},
 		{"ALTER TABLE test ADD INDEX k2 (existing_col), ALGORITHM=COPY", AlgoCopy, LockShared, true, "more expensive", ""},
-		{"ALTER TABLE test ADD INDEX k2 (existing_col), LOCK=SHARED", AlgoInplace, LockShared, false, "", ""},
-		{"ALTER TABLE test ADD INDEX k2 (existing_col), LOCK=EXCLUSIVE", AlgoInplace, LockExclusive, false, "", ""},
+		{"ALTER TABLE test ADD INDEX k2 (existing_col), LOCK=SHARED", AlgoInplace, LockShared, false, "blocks more than necessary", ""},
+		{"ALTER TABLE test ADD INDEX k2 (existing_col), LOCK=EXCLUSIVE", AlgoInplace, LockExclusive, false, "blocks more than necessary", ""},
 		{"ALTER TABLE test ADD COLUMN n INT, ALTER COLUMN existing_col SET DEFAULT 'x', ALGORITHM=INPLACE", AlgoInplace, LockNone, true, "more expensive", ""},
 		// LOCK without ALGORITHM keeps an INSTANT operation INSTANT.
 		{"ALTER TABLE test ADD COLUMN n INT, LOCK=SHARED", AlgoInstant, LockNone, false, "", ""},
@@ -126,8 +126,8 @@ func TestRequestedAlgorithmLock_TextsAndBreakdown(t *testing.T) {
 		"ALTER TABLE test ADD COLUMN n INT, ALGORITHM=COPY, LOCK=EXCLUSIVE",
 	} {
 		r := Analyze(requestedInput(t, sql))
-		if strings.Contains(r.Recommendation, "Reads allowed") || !strings.Contains(r.Recommendation, "reads") {
-			t.Errorf("%s: Recommendation = %q, want it to say reads are blocked", sql, r.Recommendation)
+		if strings.Contains(strings.ToLower(r.Recommendation), "reads allowed") || !strings.Contains(r.Recommendation, "reads and writes blocked") {
+			t.Errorf("%s: Recommendation = %q, want it to say reads and writes are blocked", sql, r.Recommendation)
 		}
 	}
 	// A rejected LOCK names the lock that is actually required.
@@ -163,5 +163,31 @@ func TestRequestedAlgorithmLock_TextsAndBreakdown(t *testing.T) {
 	if !r.SubOpResults[0].Classification.RebuildsTable || r.SubOpResults[1].Classification.RebuildsTable {
 		t.Errorf("sub-op rebuild flags = %v/%v, want true/false",
 			r.SubOpResults[0].Classification.RebuildsTable, r.SubOpResults[1].Classification.RebuildsTable)
+	}
+}
+
+// Second review: stricter lock in the breakdown and its warning; no dangling recommendation.
+func TestRequestedAlgorithmLock_LockBreakdownAndWarning(t *testing.T) {
+	r := Analyze(requestedInput(t, "ALTER TABLE test ADD INDEX k2 (existing_col), ADD COLUMN n INT, LOCK=SHARED"))
+	if r.Classification.Lock != LockShared {
+		t.Fatalf("lock = %s, want SHARED", r.Classification.Lock)
+	}
+	for i, sr := range r.SubOpResults {
+		if sr.Classification.Lock != LockShared {
+			t.Errorf("sub-op %d (%s) lock = %s, want SHARED", i, sr.Op, sr.Classification.Lock)
+		}
+	}
+	if !hasWarning(r, "blocks more than necessary") {
+		t.Errorf("Warnings = %v, want the stricter-lock warning", r.Warnings)
+	}
+	// An INSTANT operation ignores LOCK=: no stricter-lock warning there.
+	r = Analyze(requestedInput(t, "ALTER TABLE test ADD COLUMN n INT, LOCK=SHARED"))
+	if hasWarning(r, "blocks more than necessary") {
+		t.Errorf("INSTANT op: unexpected warning %v", r.Warnings)
+	}
+	// A statement already DANGEROUS for another reason gets no half sentence.
+	r = Analyze(requestedInput(t, "ALTER TABLE test ADD COLUMN existing_col INT, ALGORITHM=INPLACE"))
+	if strings.HasSuffix(strings.TrimSpace(r.Recommendation), "As written:") {
+		t.Errorf("Recommendation ends with a dangling 'As written:': %q", r.Recommendation)
 	}
 }
