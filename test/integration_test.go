@@ -22,6 +22,8 @@ Integration tests for dbsafe with real MySQL instances.
 
 To run these tests:
 1. Start test databases: docker-compose -f docker-compose.test.yml up -d
+   (after pulling changes to the compose file, run `down -v` first so init scripts
+   such as test/grant-process.sql run on fresh data)
 2. Wait for healthy: docker-compose -f docker-compose.test.yml ps
 3. Run tests: go test -tags=integration ./test
 4. Cleanup: docker-compose -f docker-compose.test.yml down -v
