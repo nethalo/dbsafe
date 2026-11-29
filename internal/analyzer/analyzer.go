@@ -1320,15 +1320,21 @@ func reorderKeepsColumnAttributes(subOp parser.SubOperation, col *mysql.ColumnIn
 var tableDefaultCollationRe = regexp.MustCompile(`(?i)\bCOLLATE=([A-Za-z0-9_]+)`)
 
 // tableDefaultCollation returns the table's default collation from its CREATE TABLE text,
-// or "" when it is not written there. Only the table options (after the closing "\n)" of
-// the column list) are searched, so a column COMMENT containing "COLLATE=" cannot match;
-// COLLATE comes before the table COMMENT in SHOW CREATE TABLE output.
+// or "" when it is not written there. Only the table options are searched: the text after
+// the closing "\n)" of the column list and before any COMMENT= or partition clause, which
+// SHOW CREATE TABLE prints after COLLATE=. So no COMMENT text containing "COLLATE=" matches.
 func tableDefaultCollation(createTable string) string {
 	i := strings.LastIndex(createTable, "\n)")
 	if i < 0 {
 		return ""
 	}
-	if m := tableDefaultCollationRe.FindStringSubmatch(createTable[i:]); m != nil {
+	opts := createTable[i:]
+	for _, stop := range []string{"COMMENT=", "\n/*!", "PARTITION BY"} {
+		if j := strings.Index(strings.ToUpper(opts), stop); j >= 0 {
+			opts = opts[:j]
+		}
+	}
+	if m := tableDefaultCollationRe.FindStringSubmatch(opts); m != nil {
 		return strings.ToLower(m[1])
 	}
 	return ""
@@ -1440,7 +1446,7 @@ func aggregateMultipleOps(subOps []parser.SubOperation, meta *mysql.TableMetadat
 	// that does not name its own charset/collation: the reorder cannot be proven cheap.
 	tableCharsetChanges := false
 	for _, s := range subOps {
-		if s.Op == parser.ChangeCharset || s.Op == parser.ConvertCharset {
+		if s.Op == parser.ChangeCharset || s.Op == parser.ConvertCharset || s.ChangesTableCharset {
 			tableCharsetChanges = true
 		}
 	}

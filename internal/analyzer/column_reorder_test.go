@@ -102,6 +102,10 @@ func TestColumnReorder_ByKind(t *testing.T) {
 		{"ALTER TABLE tq CHANGE COLUMN c c VARCHAR(50) BINARY FIRST", copyW},
 		// The same ALTER changes the table default charset: the moved column may follow it.
 		{"ALTER TABLE tq MODIFY COLUMN c VARCHAR(50) AFTER id, DEFAULT CHARSET=latin1", copyW},
+		// ... also when it is grouped with other table options (one TableOptions group).
+		{"ALTER TABLE tq MODIFY COLUMN c VARCHAR(50) AFTER id, ENGINE=InnoDB DEFAULT CHARSET=latin1", copyW},
+		{"ALTER TABLE tq MODIFY COLUMN c VARCHAR(50) AFTER id, ROW_FORMAT=DYNAMIC COLLATE=utf8mb4_bin", copyW},
+		{"ALTER TABLE tq MODIFY COLUMN c VARCHAR(50) AFTER id, AUTO_INCREMENT=10 CHARACTER SET latin1", copyW},
 		// Adding or removing AUTO_INCREMENT: not provable (safe side).
 		{"ALTER TABLE tq MODIFY COLUMN a INT AUTO_INCREMENT AFTER c", copyW},
 		{"ALTER TABLE tq CHANGE COLUMN a a INT NOT NULL AUTO_INCREMENT FIRST", copyW},
@@ -190,6 +194,10 @@ func TestTableDefaultCollation(t *testing.T) {
 		// A column comment that contains "COLLATE=" must not be taken for the table option.
 		{"CREATE TABLE `t` (\n  `x` varchar(10) COMMENT 'COLLATE=utf8mb4_bin'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci"},
 		{"CREATE TABLE `t` (\n  `x` varchar(10) COMMENT 'COLLATE=utf8mb4_bin'\n) ENGINE=InnoDB DEFAULT CHARSET=latin1", ""},
+		// A table COMMENT (or partition text) containing "COLLATE=" is not the table option.
+		{"CREATE TABLE `t` (\n  `x` int\n) ENGINE=InnoDB DEFAULT CHARSET=latin1 COMMENT='COLLATE=utf8mb4_bin'", ""},
+		{"CREATE TABLE `t` (\n  `x` int\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='COLLATE=utf8mb4_bin'", "utf8mb4_0900_ai_ci"},
+		{"CREATE TABLE `t` (\n  `x` int\n) ENGINE=InnoDB DEFAULT CHARSET=latin1\n/*!50100 PARTITION BY HASH (`x`) (PARTITION p0 COMMENT = 'COLLATE=utf8mb4_bin') */", ""},
 		{"", ""},
 	} {
 		if got := tableDefaultCollation(tc.create); got != tc.want {

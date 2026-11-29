@@ -116,6 +116,9 @@ type SubOperation struct {
 	NewColumnCollation string
 	// NewColumnBinary: MODIFY/CHANGE COLUMN has the BINARY attribute (binary collation of the charset).
 	NewColumnBinary bool
+	// ChangesTableCharset: a table-options group that sets CHARSET/CHARACTER SET/COLLATE,
+	// whatever option the group is classified by (e.g. ENGINE=InnoDB DEFAULT CHARSET=latin1).
+	ChangesTableCharset bool
 }
 
 // ParsedSQL holds the result of parsing a SQL statement.
@@ -628,9 +631,13 @@ func extractAlterOpDetails(opt sqlparser.AlterOption) SubOperation {
 
 	case sqlparser.TableOptions:
 		for _, tableOpt := range o {
-			if strings.ToUpper(tableOpt.Name) == "ENGINE" && tableOpt.String != "" {
-				subOp.NewEngine = strings.ToLower(tableOpt.String)
-				break
+			switch strings.ToUpper(tableOpt.Name) {
+			case "ENGINE":
+				if tableOpt.String != "" && subOp.NewEngine == "" {
+					subOp.NewEngine = strings.ToLower(tableOpt.String)
+				}
+			case "CHARSET", "CHARACTER SET", "CHAR SET", "COLLATE":
+				subOp.ChangesTableCharset = true
 			}
 		}
 	}
