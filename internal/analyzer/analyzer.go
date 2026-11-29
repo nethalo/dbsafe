@@ -488,30 +488,20 @@ func analyzeDDL(input Input, result *Result) {
 		result.Warnings = append(result.Warnings, subOpWarnings...)
 	}
 
-	// For MODIFY COLUMN: nullability change (NULL ↔ NOT NULL) with same base type → INPLACE rebuild.
+	// For MODIFY/CHANGE COLUMN: nullability change (NULL ↔ NOT NULL) with same base type →
+	// INPLACE rebuild (CHANGE verified on 8.0.28, 8.0.46, 8.4.13, issue #79).
 	// The FIRST/AFTER reorder rule is applied after this block (see applyColumnReorder).
-	if input.Parsed.DDLOp == parser.ModifyColumn && input.Parsed.NewColumnNullable != nil && input.Parsed.NewColumnType != "" {
-		oldType := findColumnType(input.Meta.Columns, input.Parsed.ColumnName)
-		if oldType != "" {
-			newBase := strings.ToLower(strings.TrimSpace(input.Parsed.NewColumnType))
-			sameBaseType := normalizeColumnType(oldType) == normalizeColumnType(newBase)
-			if sameBaseType {
-				for _, col := range input.Meta.Columns {
-					if strings.EqualFold(col.Name, input.Parsed.ColumnName) {
-						newNullable := *input.Parsed.NewColumnNullable
-						if newNullable != col.Nullable {
-							result.Classification = DDLClassification{
-								Algorithm:     AlgoInplace,
-								Lock:          LockNone,
-								RebuildsTable: true,
-								Notes:         "Nullability change (NULL ↔ NOT NULL) with same base type: INPLACE with table rebuild, concurrent DML allowed.",
-							}
-						}
-						break
-					}
-				}
-			}
+	if p := input.Parsed; p.DDLOp == parser.ModifyColumn || p.DDLOp == parser.ChangeColumn {
+		col := p.ColumnName
+		if p.DDLOp == parser.ChangeColumn {
+			col = p.OldColumnName
 		}
+		if nullabilityChangeRebuilds(input.Meta, col, p.NewColumnType, p.NewColumnNullable) {
+			result.Classification = nullabilityChangeClassification()
+		}
+	}
+	if input.Parsed.DDLOp == parser.AddFulltextIndex {
+		result.Classification = subsequentFulltextIndex(result.Classification, input.Meta)
 	}
 
 	if input.Parsed.DDLOp == parser.RenameColumn {
@@ -536,16 +526,13 @@ func analyzeDDL(input Input, result *Result) {
 	if cls, warn := applyVirtualColumnRules(result.Classification, input.Parsed.SubOperations, input.Meta, v); warn != "" {
 		result.Classification = cls
 		result.Warnings = append(result.Warnings, warn)
-		for i := range result.SubOpResults {
-			c := &result.SubOpResults[i].Classification
-			switch {
-			case cls.Algorithm == AlgoCopy && c.Algorithm != AlgoCopy:
-				c.Algorithm, c.Lock, c.RebuildsTable = AlgoCopy, cls.Lock, true
-				c.Notes = "Part of a statement that a VIRTUAL column change forces to COPY: the whole table is copied."
-			case cls.Algorithm != AlgoCopy && lockCost(string(cls.Lock)) > lockCost(string(c.Lock)):
-				c.Lock = cls.Lock
-			}
-		}
+		alignForcedSubOps(cls, result.SubOpResults, "a VIRTUAL column change")
+	}
+	// FULLTEXT / SPATIAL indexes change how the table can be rebuilt (issue #79).
+	if cls, warn := applyIndexTypeRules(result.Classification, input.Parsed.SubOperations, input.Meta); warn != "" {
+		result.Classification = cls
+		result.Warnings = append(result.Warnings, warn)
+		alignForcedSubOps(cls, result.SubOpResults, "a FULLTEXT/SPATIAL index")
 	}
 
 	// ADD COLUMN ... DEFAULT (UUID()) and similar: MySQL rejects the statement outright
@@ -582,6 +569,12 @@ func analyzeDDL(input Input, result *Result) {
 				result.Warnings = append(result.Warnings,
 					"Requested ALGORITHM=INPLACE is not supported for this statement: "+w+" MySQL will reject this statement with ERROR 1846. Remove ALGORITHM=INPLACE (it runs INSTANT without it).")
 			}
+		}
+		// A requested INPLACE that rebuilds a table with a SPATIAL index blocks writes (#79).
+		if tableHasIndexType(input.Meta, "SPATIAL") && runs.Algorithm == AlgoInplace && runs.RebuildsTable &&
+			lockCost(string(runs.Lock)) < lockCost(string(LockShared)) {
+			runs.Lock = LockShared
+			result.Warnings = append(result.Warnings, spatialRebuildWarning)
 		}
 		result.Classification = runs
 		if result.Classification.Algorithm != natural.Algorithm || result.Classification.Lock != natural.Lock {
@@ -1385,6 +1378,12 @@ func classifySubOp(subOp parser.SubOperation, meta *mysql.TableMetadata, fkCheck
 		if !strings.EqualFold(subOp.OldColumnName, subOp.ColumnName) {
 			cls = inboundFKBlocksInstantRename(cls, subOp.OldColumnName, meta)
 		}
+		if cls.Algorithm != AlgoCopy && nullabilityChangeRebuilds(meta, subOp.OldColumnName, subOp.NewColumnType, subOp.NewColumnNullable) {
+			cls = nullabilityChangeClassification()
+		}
+
+	case parser.AddFulltextIndex:
+		cls = subsequentFulltextIndex(cls, meta)
 
 	case parser.ModifyColumn:
 		if subOp.NewColumnType != "" && meta != nil {
@@ -1743,6 +1742,107 @@ func applyVirtualColumnRules(c DDLClassification, subOps []parser.SubOperation, 
 	}
 
 	return c, ""
+}
+
+// alignForcedSubOps makes the per-sub-operation breakdown follow a classification that a
+// table-wide rule forced: under COPY every sub-operation is a copy; otherwise sub-operations
+// take the stricter lock.
+func alignForcedSubOps(cls DDLClassification, results []SubOpResult, cause string) {
+	for i := range results {
+		c := &results[i].Classification
+		switch {
+		case cls.Algorithm == AlgoCopy && c.Algorithm != AlgoCopy:
+			c.Algorithm, c.Lock, c.RebuildsTable = AlgoCopy, cls.Lock, true
+			c.Notes = "Part of a statement that " + cause + " forces to COPY: the whole table is copied."
+		case cls.Algorithm != AlgoCopy && c.Algorithm != AlgoInstant && lockCost(string(cls.Lock)) > lockCost(string(c.Lock)):
+			c.Lock = cls.Lock
+		}
+	}
+}
+
+// applyIndexTypeRules returns the classification for a table that has a FULLTEXT or SPATIAL
+// index (issue #79). Verified on MySQL 8.0.28, 8.0.46 and 8.4.13:
+//   - FULLTEXT: ADD/DROP of a regular column (even where it would be INSTANT) and any table
+//     rebuild are COPY (INSTANT and INPLACE are rejected with ERROR 1846);
+//   - SPATIAL: a table rebuild runs INPLACE but LOCK=NONE is rejected (writes blocked);
+//     INSTANT operations stay INSTANT.
+//
+// Operations that do not rebuild are not affected. Returns c and "" when no rule applies.
+func applyIndexTypeRules(c DDLClassification, subOps []parser.SubOperation, meta *mysql.TableMetadata) (DDLClassification, string) {
+	if c.Algorithm == AlgoCopy || meta == nil {
+		return c, ""
+	}
+	regularAddDrop := false
+	for _, s := range subOps {
+		switch s.Op {
+		case parser.AddColumn:
+			if !s.OnlyGeneratedColumns {
+				regularAddDrop = true
+			}
+		case parser.DropColumn:
+			if col := findColumnInfo(meta, s.ColumnName); col == nil || !col.IsVirtualGenerated {
+				regularAddDrop = true
+			}
+		}
+	}
+	if tableHasIndexType(meta, "FULLTEXT") && (regularAddDrop || c.RebuildsTable) {
+		return DDLClassification{Algorithm: AlgoCopy, Lock: LockShared, RebuildsTable: true,
+				Notes: "Table with a FULLTEXT index: adding/dropping a column or rebuilding the table is COPY."},
+			"The table has a FULLTEXT index: adding or dropping a column, or any change that rebuilds the table, cannot run INSTANT or INPLACE (MySQL ERROR 1846); the table is copied with writes blocked."
+	}
+	if tableHasIndexType(meta, "SPATIAL") && c.Algorithm == AlgoInplace && c.RebuildsTable &&
+		lockCost(string(c.Lock)) < lockCost(string(LockShared)) {
+		c.Lock = LockShared
+		c.Notes = "Table with a SPATIAL index: the rebuild needs LOCK=SHARED."
+		return c, spatialRebuildWarning
+	}
+	return c, ""
+}
+
+const spatialRebuildWarning = "The table has a SPATIAL index: rebuilding it blocks writes (LOCK=NONE is rejected with ERROR 1846)."
+
+// nullabilityChangeRebuilds reports whether a MODIFY/CHANGE keeps the base type of column
+// col but flips it between NULL and NOT NULL: MySQL then rebuilds the table INPLACE.
+// newNullable nil (no NULL/NOT NULL written) is treated as "no change". That is a known
+// gap: MySQL then makes the column NULL (and rebuilds); see issue #84.
+func nullabilityChangeRebuilds(meta *mysql.TableMetadata, col, newType string, newNullable *bool) bool {
+	if meta == nil || newNullable == nil || newType == "" {
+		return false
+	}
+	info := findColumnInfo(meta, col)
+	if info == nil || normalizeColumnType(info.Type) != normalizeColumnType(newType) {
+		return false
+	}
+	return *newNullable != info.Nullable
+}
+
+func nullabilityChangeClassification() DDLClassification {
+	return DDLClassification{Algorithm: AlgoInplace, Lock: LockNone, RebuildsTable: true,
+		Notes: "Nullability change (NULL ↔ NOT NULL) with same base type: INPLACE with table rebuild, concurrent DML allowed."}
+}
+
+// subsequentFulltextIndex: only the first FULLTEXT index of a table rebuilds it (to add
+// FTS_DOC_ID); on a table that already has one, ADD FULLTEXT INDEX runs INPLACE with
+// LOCK=SHARED and no rebuild (verified on 8.0.28, 8.0.46, 8.4.13, issue #79).
+func subsequentFulltextIndex(c DDLClassification, meta *mysql.TableMetadata) DDLClassification {
+	if c.Algorithm == AlgoInplace && tableHasIndexType(meta, "FULLTEXT") {
+		c.RebuildsTable = false
+		c.Notes = "ADD FULLTEXT INDEX on a table that already has one: INPLACE with SHARED lock, no rebuild (writes blocked)."
+	}
+	return c
+}
+
+// tableHasIndexType reports whether the table has an index of the given type (e.g. FULLTEXT).
+func tableHasIndexType(meta *mysql.TableMetadata, idxType string) bool {
+	if meta == nil {
+		return false
+	}
+	for _, ix := range meta.Indexes {
+		if strings.EqualFold(ix.Type, idxType) {
+			return true
+		}
+	}
+	return false
 }
 
 // plainIndex reports whether name is a known non-unique BTREE index of the table.
