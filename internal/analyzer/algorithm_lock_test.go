@@ -240,8 +240,9 @@ func TestCheckRequestedAlgorithmLock(t *testing.T) {
 				RequestedAlgorithm: tt.reqAlgo,
 				RequestedLock:      tt.reqLock,
 			}
-			result := &Result{Classification: DDLClassification{Algorithm: tt.classAlgo, Lock: tt.classLock}}
-			checkRequestedAlgorithmLock(parsed, result)
+			c := DDLClassification{Algorithm: tt.classAlgo, Lock: tt.classLock}
+			result := &Result{Classification: c}
+			checkRequestedAlgorithmLock(parsed, c, result)
 			if len(result.Warnings) != tt.wantWarnCount {
 				t.Fatalf("Warnings = %v, want %d warning(s)", result.Warnings, tt.wantWarnCount)
 			}

@@ -38,6 +38,11 @@ const ptOSCTriggerRationale = "gh-ost cannot operate on tables with existing tri
 	"during the shadow table population, causing data corruption or errors. " +
 	"pt-online-schema-change supports --preserve-triggers to safely migrate tables that have triggers."
 
+// ptOSCRenameColumnRationale explains why gh-ost cannot run an ALTER with RENAME COLUMN.
+const ptOSCRenameColumnRationale = "gh-ost only detects column renames written as CHANGE COLUMN old new <type>; " +
+	"with RENAME COLUMN it copies only the columns whose names match, so the renamed column would be " +
+	"left empty (NULL or its default) without an error. pt-online-schema-change handles RENAME COLUMN."
+
 // ptOSCForeignKeyRationale explains why gh-ost cannot be used on tables with foreign keys.
 const ptOSCForeignKeyRationale = "gh-ost cannot operate on tables that have foreign key constraints " +
 	"(either as a child or parent table). It creates a shadow table and performs an atomic rename at " +
@@ -245,6 +250,9 @@ func analyzeDDL(input Input, result *Result) {
 				))
 			}
 		}
+	}
+	if input.Parsed.DDLOp == parser.ChangeColumn && !strings.EqualFold(input.Parsed.OldColumnName, input.Parsed.NewColumnName) {
+		result.Classification = inboundFKBlocksInstantRename(result.Classification, input.Parsed.OldColumnName, input.Meta)
 	}
 
 	// For MODIFY COLUMN: apply sub-type classification overrides in priority order.
@@ -506,6 +514,10 @@ func analyzeDDL(input Input, result *Result) {
 		}
 	}
 
+	if input.Parsed.DDLOp == parser.RenameColumn {
+		result.Classification = refineRenameColumn(result.Classification, input.Parsed.OldColumnName, input.Meta, v)
+	}
+
 	// MODIFY/CHANGE ... FIRST/AFTER: moving a column is never INSTANT and always rebuilds
 	// (issue #65). Applied last among the column-change refinements so a cheaper type
 	// change (VARCHAR extension, ENUM append, rename) cannot hide the reorder.
@@ -546,6 +558,17 @@ func analyzeDDL(input Input, result *Result) {
 			}
 		}
 		result.Warnings = append(kept, unsafeDefaultWarning(unsafeFn))
+	}
+
+	// An explicit, valid but more expensive ALGORITHM= (or stricter LOCK=) in the statement
+	// is what MySQL runs (issue #72): risk, method and disk estimate follow it. The natural
+	// classification is kept for the suggested DDL and the "more expensive" warning.
+	natural := result.Classification
+	if unsafeFn == "" {
+		result.Classification = applyRequestedAlgorithmLock(natural, input.Parsed, input.Meta)
+		if result.Classification.Algorithm != natural.Algorithm || result.Classification.Lock != natural.Lock {
+			alignRequestedSubOps(result.Classification, input.Parsed.SubOperations, result.SubOpResults, input.Meta)
+		}
 	}
 
 	// Determine risk and method based on algorithm
@@ -590,12 +613,14 @@ func analyzeDDL(input Input, result *Result) {
 				result.AlternativeMethod = ExecPtOSC
 				result.MethodRationale = ghostPreferredRationale
 				if result.Risk == RiskDangerous && result.Recommendation == "" {
-					result.Recommendation = "INPLACE with SHARED lock on a large table. Use an online schema change tool to avoid blocking writes."
+					result.Recommendation = fmt.Sprintf("INPLACE with %s lock on a large table. Use an online schema change tool to avoid %s.",
+						result.Classification.Lock, blockedByLock(result.Classification.Lock))
 				}
 			} else {
 				if result.Risk != RiskDangerous {
 					result.Risk = RiskCaution
-					result.Recommendation = "INPLACE with SHARED lock. Reads allowed but writes blocked. Table is small enough for direct execution during low-traffic window."
+					result.Recommendation = fmt.Sprintf("INPLACE with %s lock: %s. Table is small enough for direct execution during low-traffic window.",
+						result.Classification.Lock, lockEffect(result.Classification.Lock))
 				}
 				result.Method = ExecDirect
 			}
@@ -628,16 +653,22 @@ func analyzeDDL(input Input, result *Result) {
 				result.AlternativeMethod = ExecPtOSC
 				result.MethodRationale = ghostPreferredRationale
 				if result.Recommendation == "" {
-					result.Recommendation = "COPY algorithm on a large table. Use an online schema change tool to avoid blocking writes."
+					result.Recommendation = fmt.Sprintf("COPY algorithm on a large table. Use an online schema change tool to avoid %s.", blockedByLock(result.Classification.Lock))
 				}
 			}
 		} else {
 			if result.Risk != RiskDangerous {
 				result.Risk = RiskCaution
-				result.Recommendation = "COPY algorithm rebuilds the table. Table is small enough for direct execution during low-traffic window."
+				result.Recommendation = fmt.Sprintf("COPY algorithm rebuilds the table (%s). Table is small enough for direct execution during low-traffic window.", lockEffect(result.Classification.Lock))
 			}
 			result.Method = ExecDirect
 		}
+	}
+
+	// A needless ALGORITHM= request: say first that removing it is the cheapest fix.
+	if result.Classification.Algorithm != natural.Algorithm && unsafeFn == "" && result.Recommendation != "" {
+		result.Recommendation = fmt.Sprintf("Remove ALGORITHM=%s: without it this runs ALGORITHM=%s. As written: %s",
+			result.Classification.Algorithm, natural.Algorithm, result.Recommendation)
 	}
 
 	// gh-ost cannot operate on tables with triggers: its shadow table approach causes triggers
@@ -647,6 +678,13 @@ func analyzeDDL(input Input, result *Result) {
 		result.Method = ExecPtOSC
 		result.AlternativeMethod = ""
 		result.MethodRationale = ptOSCTriggerRationale
+	}
+
+	// gh-ost does not recognize RENAME COLUMN and would silently leave the renamed column empty.
+	if result.Method == ExecGhost && hasSubOp(input.Parsed, parser.RenameColumn) {
+		result.Method = ExecPtOSC
+		result.AlternativeMethod = ""
+		result.MethodRationale = ptOSCRenameColumnRationale
 	}
 
 	// gh-ost cannot operate on tables with foreign key constraints (child or parent side).
@@ -690,11 +728,21 @@ func analyzeDDL(input Input, result *Result) {
 
 	// Build an optimized copy-paste DDL for ALTER TABLE with INSTANT/INPLACE algorithm.
 	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(input.Parsed.RawSQL)), "ALTER TABLE") {
-		result.OptimizedDDL = buildOptimizedDDL(input.Parsed.RawSQL, result.Classification)
+		result.OptimizedDDL = buildOptimizedDDL(input.Parsed.RawSQL, natural)
 	}
 
 	// Warn when an explicit ALGORITHM=/LOCK= request conflicts with what the operation supports.
-	checkRequestedAlgorithmLock(input.Parsed, result)
+	checkRequestedAlgorithmLock(input.Parsed, natural, result)
+	if w := instantFKRenameBugWarning(input.Parsed, input.Meta); w != "" {
+		// "MySQL will reject this statement" would be wrong: the change is applied.
+		kept := result.Warnings[:0]
+		for _, old := range result.Warnings {
+			if !strings.HasPrefix(old, "Requested ALGORITHM=INSTANT is not supported") {
+				kept = append(kept, old)
+			}
+		}
+		result.Warnings = append(kept, w)
+	}
 
 	// Generate rollback SQL — not for a statement MySQL rejects: there is nothing to undo.
 	if result.Method != ExecRewrite {
@@ -927,17 +975,121 @@ func lockCost(l string) int {
 	return -1
 }
 
+// applyRequestedAlgorithmLock returns what MySQL runs when the statement asks for a valid but
+// more expensive ALGORITHM, or a stricter LOCK, than the operation needs (issue #72). A
+// request MySQL rejects (cheaper than supported) leaves c unchanged; the warning covers it.
+// Verified on 8.0.28, 8.0.46 and 8.4.13:
+//   - ALGORITHM=INPLACE on an INSTANT operation runs INPLACE; ADD/DROP of a regular column
+//     then rebuilds the table, other operations (SET DEFAULT, ...) do not;
+//   - ALGORITHM=COPY always copies the table (LOCK=SHARED unless EXCLUSIVE is asked);
+//   - LOCK= without ALGORITHM= leaves an INSTANT operation INSTANT, and is honored by an
+//     INPLACE or COPY one (ADD INDEX, LOCK=SHARED blocks writes).
+func applyRequestedAlgorithmLock(c DDLClassification, p *parser.ParsedSQL, meta *mysql.TableMetadata) DDLClassification {
+	nat := algorithmCost(string(c.Algorithm))
+	if nat < 0 {
+		return c // DEPENDS or unclassified
+	}
+	req := algorithmCost(p.RequestedAlgorithm)
+	if req >= 0 && req < nat {
+		return c // rejected by MySQL
+	}
+	out := c
+	if req > nat {
+		reqName := strings.ToUpper(p.RequestedAlgorithm)
+		switch Algorithm(reqName) {
+		case AlgoInplace:
+			out = DDLClassification{Algorithm: AlgoInplace, Lock: LockNone,
+				RebuildsTable: c.RebuildsTable || requestedInplaceRebuilds(p, meta)}
+		case AlgoCopy:
+			out = DDLClassification{Algorithm: AlgoCopy, Lock: LockShared, RebuildsTable: true}
+		}
+		out.Notes = fmt.Sprintf("Runs as requested with ALGORITHM=%s; the operation itself supports ALGORITHM=%s.", reqName, c.Algorithm)
+	}
+	if out.Algorithm != AlgoInstant {
+		if l := lockCost(p.RequestedLock); l > lockCost(string(out.Lock)) {
+			out.Lock = LockLevel(strings.ToUpper(p.RequestedLock))
+		}
+	}
+	return out
+}
+
+// alignRequestedSubOps makes the per-sub-operation breakdown match a classification that a
+// requested ALGORITHM= raised (issue #72): every cheaper sub-operation runs with the requested
+// algorithm. Under INPLACE an ADD/DROP of a regular column rebuilds, other sub-operations do
+// not; under COPY every sub-operation is a copy.
+func alignRequestedSubOps(runs DDLClassification, subOps []parser.SubOperation, results []SubOpResult, meta *mysql.TableMetadata) {
+	for i := range results {
+		c := &results[i].Classification
+		if algorithmCost(string(c.Algorithm)) >= algorithmCost(string(runs.Algorithm)) {
+			// Same (or stronger) algorithm: only a stricter requested lock applies.
+			if c.Algorithm != AlgoInstant && lockCost(string(runs.Lock)) > lockCost(string(c.Lock)) {
+				c.Lock = runs.Lock
+			}
+			continue
+		}
+		c.Algorithm = runs.Algorithm
+		switch runs.Algorithm {
+		case AlgoCopy:
+			c.Lock = runs.Lock
+			c.RebuildsTable = true
+		case AlgoInplace:
+			if lockCost(string(runs.Lock)) > lockCost(string(c.Lock)) {
+				c.Lock = runs.Lock
+			}
+			if i < len(subOps) && instantFallbackRebuilds(subOps[i], meta) {
+				c.RebuildsTable = true
+			}
+		}
+		c.Notes = fmt.Sprintf("Runs as requested with ALGORITHM=%s.", runs.Algorithm)
+	}
+}
+
+// lockEffect describes, in words, what a lock level blocks.
+func lockEffect(l LockLevel) string {
+	switch l {
+	case LockExclusive:
+		return "reads and writes blocked"
+	case LockShared:
+		return "reads allowed but writes blocked"
+	}
+	return "concurrent reads and writes allowed"
+}
+
+// blockedByLock names what an online tool avoids blocking for a lock level.
+func blockedByLock(l LockLevel) string {
+	if l == LockExclusive {
+		return "blocking reads and writes"
+	}
+	return "blocking writes"
+}
+
+// requestedInplaceRebuilds reports whether forcing ALGORITHM=INPLACE on an INSTANT statement
+// rebuilds the table: it does when any operation is an ADD/DROP of a regular column (the
+// same fallback as a compound ALTER that cannot run INSTANT, issue #63).
+func requestedInplaceRebuilds(p *parser.ParsedSQL, meta *mysql.TableMetadata) bool {
+	ops := p.SubOperations
+	if len(ops) == 0 {
+		ops = []parser.SubOperation{{Op: p.DDLOp, ColumnName: p.ColumnName}}
+	}
+	for _, op := range ops {
+		if instantFallbackRebuilds(op, meta) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkRequestedAlgorithmLock compares an explicit ALGORITHM=/LOCK= request in the statement
-// against the analyzed classification and warns when MySQL would reject the statement
+// against the operation's own classification c (and, for the lock, against what runs:
+// result.Classification) and warns when MySQL would reject the statement
 // (requested mode less restrictive than the operation supports) or when the request forces
 // a more expensive mode than necessary.
-func checkRequestedAlgorithmLock(parsed *parser.ParsedSQL, result *Result) {
+func checkRequestedAlgorithmLock(parsed *parser.ParsedSQL, c DDLClassification, result *Result) {
 	// MySQL rejects the statement for another reason, already explained; an
 	// ER_ALTER_OPERATION_NOT_SUPPORTED warning would name the wrong error.
 	if result.Method == ExecRewrite {
 		return
 	}
-	c := result.Classification
 
 	if req := algorithmCost(parsed.RequestedAlgorithm); req >= 0 {
 		supported := algorithmCost(string(c.Algorithm))
@@ -966,11 +1118,20 @@ func checkRequestedAlgorithmLock(parsed *parser.ParsedSQL, result *Result) {
 		))
 	}
 
+	// The lock is checked against what runs: ALGORITHM=COPY, LOCK=NONE is rejected even
+	// when the operation itself would support LOCK=NONE.
 	if req := lockCost(parsed.RequestedLock); req >= 0 {
-		supported := lockCost(string(c.Lock))
+		supported := lockCost(string(result.Classification.Lock))
 		if supported >= 0 && req < supported {
 			result.Warnings = append(result.Warnings, fmt.Sprintf(
-				"Requested LOCK=%s is not supported for this operation (requires LOCK=%s). MySQL will reject this statement.",
+				"Requested LOCK=%s is not supported for this operation as written (ALGORITHM=%s requires LOCK=%s). MySQL will reject this statement.",
+				strings.ToUpper(parsed.RequestedLock), result.Classification.Algorithm, result.Classification.Lock,
+			))
+		}
+		// A stricter lock than the operation needs is honored by MySQL: say it can be dropped.
+		if natural := lockCost(string(c.Lock)); c.Algorithm != AlgoInstant && result.Classification.Algorithm == c.Algorithm && natural >= 0 && req > natural && supported >= 0 && req <= supported {
+			result.Warnings = append(result.Warnings, fmt.Sprintf(
+				"Requested LOCK=%s blocks more than necessary: this operation supports LOCK=%s.",
 				strings.ToUpper(parsed.RequestedLock), c.Lock,
 			))
 		}
@@ -1193,6 +1354,9 @@ func classifySubOp(subOp parser.SubOperation, meta *mysql.TableMetadata, fkCheck
 				))
 			}
 		}
+		if !strings.EqualFold(subOp.OldColumnName, subOp.ColumnName) {
+			cls = inboundFKBlocksInstantRename(cls, subOp.OldColumnName, meta)
+		}
 
 	case parser.ModifyColumn:
 		if subOp.NewColumnType != "" && meta != nil {
@@ -1249,8 +1413,87 @@ func classifySubOp(subOp parser.SubOperation, meta *mysql.TableMetadata, fkCheck
 	if (subOp.Op == parser.ModifyColumn || subOp.Op == parser.ChangeColumn) && subOp.IsFirstAfter {
 		cls = applyColumnReorder(cls, subOp, meta)
 	}
+	if subOp.Op == parser.RenameColumn {
+		cls = refineRenameColumn(cls, subOp.OldColumnName, meta, v)
+	}
 
 	return cls, warnings
+}
+
+// refineRenameColumn adjusts the matrix verdict for RENAME COLUMN (issue #71): INSTANT from
+// 8.0.28 (the matrix range V8_0_Instant starts at 8.0.12), except for a column that another
+// table's FOREIGN KEY references, which MySQL renames INPLACE without a rebuild (ERROR 1846
+// for INSTANT). Verified on 8.0.28, 8.0.46 and 8.4.13.
+func refineRenameColumn(c DDLClassification, oldName string, meta *mysql.TableMetadata, v mysql.ServerVersion) DDLClassification {
+	if v.Major == 8 && v.Minor == 0 && v.EffectivePatch() == 28 {
+		c = DDLClassification{Algorithm: AlgoInstant, Lock: LockNone, Notes: "INSTANT, metadata-only."}
+	}
+	return inboundFKBlocksInstantRename(c, oldName, meta)
+}
+
+// instantFKRenameBugWarning flags a MySQL bug (8.0.28, 8.0.46 and 8.4.13): with
+// ALGORITHM=INSTANT, renaming (RENAME COLUMN or CHANGE COLUMN) a column that another table's
+// FOREIGN KEY references together with an ADD COLUMN fails with a bogus ERROR 1146 "Table
+// ... doesn't exist" but leaves the rename and the new column applied. A plain rejection
+// (ERROR 1846) would change nothing, so the usual "MySQL will reject" warning is misleading.
+func instantFKRenameBugWarning(p *parser.ParsedSQL, meta *mysql.TableMetadata) string {
+	if !strings.EqualFold(p.RequestedAlgorithm, "instant") || meta == nil || len(p.SubOperations) < 2 {
+		return ""
+	}
+	hasAdd, renamed := false, ""
+	for _, s := range p.SubOperations {
+		switch {
+		case s.Op == parser.AddColumn:
+			hasAdd = true
+		case s.Op == parser.RenameColumn || (s.Op == parser.ChangeColumn && !strings.EqualFold(s.OldColumnName, s.ColumnName)):
+			if inboundFKBlocksInstantRename(DDLClassification{Algorithm: AlgoInstant}, s.OldColumnName, meta).Algorithm != AlgoInstant {
+				renamed = s.OldColumnName
+			}
+		}
+	}
+	if !hasAdd || renamed == "" {
+		return ""
+	}
+	return fmt.Sprintf("MySQL bug: with ALGORITHM=INSTANT this statement fails with a misleading ERROR 1146 (\"table doesn't exist\") but still renames '%s' and adds the column. Remove ALGORITHM=INSTANT; if it already ran, check SHOW CREATE TABLE before retrying.", renamed)
+}
+
+// hasSubOp reports whether the statement (single or compound) contains an operation op.
+func hasSubOp(p *parser.ParsedSQL, op parser.DDLOperation) bool {
+	if p.DDLOp == op {
+		return true
+	}
+	for _, s := range p.SubOperations {
+		if s.Op == op {
+			return true
+		}
+	}
+	return false
+}
+
+// quoteIdent backtick-quotes a MySQL identifier, doubling embedded backticks, so a name
+// taken from the user's statement cannot break out of the generated SQL.
+func quoteIdent(name string) string {
+	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
+}
+
+// inboundFKBlocksInstantRename lowers an INSTANT rename (RENAME COLUMN, or CHANGE COLUMN with
+// a new name) of a column that another table's FOREIGN KEY references to INPLACE without a
+// rebuild: MySQL rejects INSTANT with ERROR 1846 "Columns participating in a foreign key are
+// renamed". Verified on 8.0.28, 8.0.46 and 8.4.13. Inbound keys from tables the user cannot
+// see are not in the metadata, so they cannot be detected.
+func inboundFKBlocksInstantRename(c DDLClassification, oldName string, meta *mysql.TableMetadata) DDLClassification {
+	if c.Algorithm != AlgoInstant || meta == nil {
+		return c
+	}
+	for _, fk := range meta.InboundForeignKeys {
+		for _, col := range fk.ReferencedCols {
+			if strings.EqualFold(col, oldName) {
+				return DDLClassification{Algorithm: AlgoInplace, Lock: LockNone,
+					Notes: fmt.Sprintf("Column is referenced by FOREIGN KEY %s on %s: INSTANT is not supported; INPLACE, metadata-only.", fk.Name, fk.ChildTable)}
+			}
+		}
+	}
+	return c
 }
 
 // applyColumnReorder returns the classification for a MODIFY/CHANGE that moves a column
@@ -1859,9 +2102,9 @@ func validateColumnOperation(input Input, result *Result) {
 	p := input.Parsed
 
 	// Helper to check if column exists
-	columnExists := func(colName string) bool {
+	columnExists := func(colName string) bool { // MySQL column names are case-insensitive
 		for _, col := range input.Meta.Columns {
-			if col.Name == colName {
+			if strings.EqualFold(col.Name, colName) {
 				return true
 			}
 		}
@@ -1901,9 +2144,21 @@ func validateColumnOperation(input Input, result *Result) {
 		}
 
 		// Only warn about new name if it's different from old name and already exists
-		if p.OldColumnName != p.NewColumnName && newExists {
+		if !strings.EqualFold(p.OldColumnName, p.NewColumnName) && newExists {
 			result.Warnings = append(result.Warnings,
 				fmt.Sprintf("Target column name '%s' already exists! This CHANGE COLUMN operation will fail.", p.NewColumnName))
+			result.Risk = RiskDangerous
+		}
+
+	case parser.RenameColumn:
+		if !columnExists(p.OldColumnName) {
+			result.Warnings = append(result.Warnings,
+				fmt.Sprintf("Source column '%s' does not exist! This RENAME COLUMN operation will fail.", p.OldColumnName))
+			result.Risk = RiskDangerous
+		}
+		if !strings.EqualFold(p.OldColumnName, p.NewColumnName) && columnExists(p.NewColumnName) {
+			result.Warnings = append(result.Warnings,
+				fmt.Sprintf("Target column name '%s' already exists! This RENAME COLUMN operation will fail.", p.NewColumnName))
 			result.Risk = RiskDangerous
 		}
 	}
@@ -2104,9 +2359,17 @@ func generateDDLRollback(input Input, result *Result) {
 			result.RollbackNotes = "Reverse the RENAME TABLE with the original and new names swapped."
 		}
 
+	case parser.RenameColumn:
+		if p.OldColumnName != "" && p.NewColumnName != "" {
+			result.RollbackSQL = fmt.Sprintf("ALTER TABLE %s RENAME COLUMN %s TO %s;", tbl, quoteIdent(p.NewColumnName), quoteIdent(p.OldColumnName))
+			result.RollbackNotes = "RENAME COLUMN is a metadata-only operation."
+		} else {
+			result.RollbackNotes = "Reverse the RENAME COLUMN with the original and new names swapped."
+		}
+
 	case parser.RenameIndex:
 		if p.IndexName != "" && p.NewIndexName != "" {
-			result.RollbackSQL = fmt.Sprintf("ALTER TABLE %s RENAME INDEX `%s` TO `%s`;", tbl, p.NewIndexName, p.IndexName)
+			result.RollbackSQL = fmt.Sprintf("ALTER TABLE %s RENAME INDEX %s TO %s;", tbl, quoteIdent(p.NewIndexName), quoteIdent(p.IndexName))
 			result.RollbackNotes = "RENAME INDEX is a metadata-only operation. Instant."
 		} else {
 			result.RollbackNotes = "Reverse the RENAME INDEX with the original and new names swapped."
