@@ -29,6 +29,7 @@ To run these tests:
 Environment variables:
 - MYSQL_STANDALONE_DSN: DSN for standalone MySQL (default: dbsafe:test_password@tcp(localhost:13306)/testdb)
 - MYSQL_LTS_DSN: DSN for MySQL 8.4 LTS
+- MYSQL_8028_DSN: DSN for MySQL 8.0.28 (default: dbsafe:test_password@tcp(localhost:13313)/testdb)
 - PERCONA_DSN: DSN for Percona Server
 - PXC_DSN: DSN for Percona XtraDB Cluster
 - GR_DSN: DSN for Group Replication

@@ -468,17 +468,24 @@ func ClassifyDDL(op parser.DDLOperation, major, minor, patch int) DDLClassificat
 // For example, ADD COLUMN FIRST/AFTER on pre-8.0.29 is INPLACE, not INSTANT.
 func ClassifyDDLWithContext(parsed *parser.ParsedSQL, major, minor, patch int) DDLClassification {
 	c := ClassifyDDL(parsed.DDLOp, major, minor, patch)
+	return adjustForColumnPosition(c, parsed.DDLOp, parsed.IsFirstAfter, major, minor, patch)
+}
 
-	// Adjust for FIRST/AFTER on ADD COLUMN
-	if parsed.DDLOp == parser.AddColumn && parsed.IsFirstAfter {
-		vr := classifyVersion(major, minor, patch)
-		if vr == V8_0_Instant {
-			// 8.0.12-8.0.28: INSTANT only for trailing position
-			c.Algorithm = AlgoInplace
-			c.Notes = "ADD COLUMN with FIRST/AFTER uses INPLACE in 8.0.12-8.0.28. INSTANT only for trailing position."
-		}
-		// 8.0.29+ and 8.4: INSTANT works for any position, no change needed
+// adjustForColumnPosition applies the FIRST/AFTER rule for ADD COLUMN. It is shared by
+// the single-op path and by each sub-operation of a compound ALTER so the two cannot
+// drift apart (issue #61).
+//
+// On 8.0.12-8.0.28 INSTANT only supports trailing columns: a positional ADD COLUMN is
+// rejected with ALGORITHM=INSTANT and runs INPLACE with a table rebuild, alone or in a
+// compound ALTER. 8.0.29+ and 8.4 add columns INSTANT in any position. Verified on
+// 8.0.20, 8.0.28, 8.0.29 and 8.4.13 (InnoDB TABLE_ID changes after the INPLACE add).
+func adjustForColumnPosition(c DDLClassification, op parser.DDLOperation, isFirstAfter bool, major, minor, patch int) DDLClassification {
+	if op != parser.AddColumn || !isFirstAfter || classifyVersion(major, minor, patch) != V8_0_Instant {
+		return c
 	}
-
+	c.Algorithm = AlgoInplace
+	c.Lock = LockNone
+	c.RebuildsTable = true
+	c.Notes = "ADD COLUMN with FIRST/AFTER uses INPLACE with a table rebuild in 8.0.12-8.0.28 (INSTANT only supports trailing columns there). Concurrent DML allowed."
 	return c
 }
