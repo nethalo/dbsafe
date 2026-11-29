@@ -28,6 +28,9 @@ func TestIntegration_CompoundRebuild_MatchesServer(t *testing.T) {
 		{"ADD COLUMN n INT, RENAME INDEX idx_email TO idx_e", true},
 		{"DROP COLUMN age, ADD INDEX ix_name (name)", true},
 		{"ADD COLUMN v2 INT AS (age * 2) VIRTUAL, ADD INDEX ix_name (name)", false},
+		// A STORED generated column that is not first in the list still copies the table.
+		{"ADD COLUMN (v2 INT AS (age * 2) VIRTUAL, s2 INT AS (age * 3) STORED), ADD INDEX ix_name (name)", true},
+		{"ADD COLUMN (v2 INT AS (age * 2) VIRTUAL, s2 INT AS (age * 3) STORED)", true},
 		{"ALTER COLUMN age SET DEFAULT 5, ADD INDEX ix_name (name)", false},
 		{"MODIFY COLUMN status ENUM('active', 'inactive', 'archived') DEFAULT 'active', ADD INDEX ix_name (name)", false},
 		// v is a VIRTUAL generated column added before each case: exercises IsVirtualGenerated

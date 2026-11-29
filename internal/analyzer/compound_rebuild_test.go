@@ -49,6 +49,9 @@ func TestCompoundInstantFallback_Rebuild(t *testing.T) {
 		{"ALTER TABLE test ADD COLUMN (v INT AS (id*2) VIRTUAL, n INT), ADD INDEX ix2 (id)", AlgoInplace, true},
 		{"ALTER TABLE test ADD COLUMN (n INT, v INT AS (id*2) VIRTUAL), ADD INDEX ix2 (id)", AlgoInplace, true},
 		{"alter table test add column (`v` int as (id*2) virtual, `v3` int as (id*3) virtual), add index ix2 (id)", AlgoInplace, false},
+		// A STORED generated column anywhere in the list copies the table.
+		{"ALTER TABLE test ADD COLUMN (v INT AS (id*2) VIRTUAL, s INT AS (id*3) STORED), ADD INDEX ix2 (id)", AlgoCopy, true},
+		{"ALTER TABLE test ADD COLUMN (v INT AS (id*2) VIRTUAL, s INT AS (id*3) STORED)", AlgoCopy, true},
 		// INSTANT operations that do not rebuild when they fall back to INPLACE.
 		{"ALTER TABLE test ADD COLUMN v INT AS (id*2) VIRTUAL, ADD INDEX ix2 (id)", AlgoInplace, false},
 		{"ALTER TABLE test DROP COLUMN g, ADD INDEX ix2 (id)", AlgoInplace, false},
