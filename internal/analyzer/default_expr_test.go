@@ -98,8 +98,8 @@ func TestAddColumnDefaultExpr_RequestedAlgorithmRejected(t *testing.T) {
 	}
 }
 
-// In a compound ALTER only the sub-operation with the expression default is COPY,
-// and the combined result is COPY.
+// In a compound ALTER the expression default forces COPY, so the whole statement (and
+// every sub-operation in the breakdown) is COPY.
 func TestAddColumnDefaultExpr_MultipleOps(t *testing.T) {
 	r := analyzeSQL(t, "ALTER TABLE test ADD COLUMN x INT, ADD COLUMN j JSON DEFAULT (JSON_OBJECT())", v8_0_35, 1<<20)
 	if r.Classification.Algorithm != AlgoCopy || r.Classification.Lock != LockShared || !r.Classification.RebuildsTable {
@@ -109,8 +109,8 @@ func TestAddColumnDefaultExpr_MultipleOps(t *testing.T) {
 	if len(r.SubOpResults) != 2 {
 		t.Fatalf("SubOpResults len = %d, want 2", len(r.SubOpResults))
 	}
-	if got := r.SubOpResults[0].Classification.Algorithm; got != AlgoInstant {
-		t.Errorf("SubOpResults[0] (ADD x INT) = %s, want INSTANT", got)
+	if got := r.SubOpResults[0].Classification.Algorithm; got != AlgoCopy {
+		t.Errorf("SubOpResults[0] (ADD x INT) = %s, want COPY (the statement copies)", got)
 	}
 	if got := r.SubOpResults[1].Classification.Algorithm; got != AlgoCopy {
 		t.Errorf("SubOpResults[1] (ADD j ... DEFAULT (expr)) = %s, want COPY", got)

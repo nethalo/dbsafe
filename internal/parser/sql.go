@@ -107,6 +107,10 @@ type SubOperation struct {
 	IsGeneratedColumn bool     // ADD/MODIFY ... AS (...) expression
 	NewEngine         string   // ENGINE=<name>
 	CheckExpr         string   // ADD CONSTRAINT CHECK (expr)
+
+	// OnlyGeneratedColumns: ADD COLUMN where every added column is a VIRTUAL generated column.
+	// The zero value (false) means "at least one regular column", the safe default.
+	OnlyGeneratedColumns bool
 }
 
 // ParsedSQL holds the result of parsing a SQL statement.
@@ -513,6 +517,21 @@ func extractAlterOpDetails(opt sqlparser.AlterOption) SubOperation {
 			}
 			if o.First || o.After != nil {
 				subOp.IsFirstAfter = true
+			}
+		}
+		// ADD COLUMN (v INT AS (...) VIRTUAL, n INT): the flags above come from the first
+		// column only; a regular or STORED column later in the list still rebuilds (#63).
+		subOp.OnlyGeneratedColumns = len(o.Columns) > 0
+		for _, col := range o.Columns {
+			opts := col.Type.Options
+			if opts == nil || opts.As == nil {
+				subOp.OnlyGeneratedColumns = false
+				continue
+			}
+			if opts.Storage == sqlparser.StoredStorage {
+				subOp.OnlyGeneratedColumns = false
+				subOp.IsGeneratedColumn = true
+				subOp.IsGeneratedStored = true
 			}
 		}
 		// Check every column: ADD COLUMN (a INT, b JSON DEFAULT (...)) puts the

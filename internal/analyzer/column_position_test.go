@@ -78,8 +78,9 @@ func TestAddColumnPosition_ByVersion(t *testing.T) {
 	}
 }
 
-// Each sub-operation is classified on its own: in a compound ALTER on 8.0.28 only
-// the positional ADD COLUMN is INPLACE+rebuild; the trailing one stays INSTANT.
+// In a compound ALTER on 8.0.28 the positional ADD COLUMN is INPLACE+rebuild, so the
+// whole statement runs INPLACE and the trailing ADD COLUMN falls back to INPLACE+rebuild
+// as well (issue #63).
 func TestAddColumnPosition_SubOpResults(t *testing.T) {
 	r := analyzeSQL(t, "ALTER TABLE test ADD COLUMN a2 INT AFTER id, ADD COLUMN b INT", v8_0_28, 1<<20)
 	if len(r.SubOpResults) != 2 {
@@ -88,8 +89,8 @@ func TestAddColumnPosition_SubOpResults(t *testing.T) {
 	if c := r.SubOpResults[0].Classification; c.Algorithm != AlgoInplace || !c.RebuildsTable {
 		t.Errorf("SubOpResults[0] (AFTER) = %s/rebuild=%v, want INPLACE/rebuild=true", c.Algorithm, c.RebuildsTable)
 	}
-	if c := r.SubOpResults[1].Classification; c.Algorithm != AlgoInstant {
-		t.Errorf("SubOpResults[1] (trailing) = %s, want INSTANT", c.Algorithm)
+	if c := r.SubOpResults[1].Classification; c.Algorithm != AlgoInplace || !c.RebuildsTable {
+		t.Errorf("SubOpResults[1] (trailing) = %s/rebuild=%v, want INPLACE/rebuild=true", c.Algorithm, c.RebuildsTable)
 	}
 }
 
