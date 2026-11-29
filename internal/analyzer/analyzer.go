@@ -538,9 +538,9 @@ func analyzeDDL(input Input, result *Result) {
 		result.Warnings = append(result.Warnings, warn)
 		for i := range result.SubOpResults {
 			c := &result.SubOpResults[i].Classification
-			if c.Algorithm == AlgoInstant {
+			if c.Algorithm != AlgoCopy {
 				c.Algorithm, c.Lock, c.RebuildsTable = AlgoCopy, cls.Lock, true
-				c.Notes = "Combined with a VIRTUAL column change that forces COPY: the whole table is copied."
+				c.Notes = "Part of a statement that a VIRTUAL column change forces to COPY: the whole table is copied."
 			}
 		}
 	}
@@ -564,8 +564,20 @@ func analyzeDDL(input Input, result *Result) {
 	// is what MySQL runs (issue #72): risk, method and disk estimate follow it. The natural
 	// classification is kept for the suggested DDL and the "more expensive" warning.
 	natural := result.Classification
+	requestRejected := false
 	if unsafeFn == "" {
-		result.Classification = applyRequestedAlgorithmLock(natural, input.Parsed, input.Meta)
+		runs := applyRequestedAlgorithmLock(natural, input.Parsed, input.Meta)
+		// ALGORITHM=INPLACE skips INSTANT; where a VIRTUAL column rule applies, INPLACE is
+		// rejected (ERROR 1846, issue #73): nothing runs, so keep the natural verdict.
+		if runs.Algorithm == AlgoInplace && natural.Algorithm == AlgoInstant {
+			if _, w := applyVirtualColumnRules(runs, input.Parsed.SubOperations, input.Meta, v); w != "" {
+				requestRejected = true
+				runs = natural
+				result.Warnings = append(result.Warnings,
+					"Requested ALGORITHM=INPLACE is not supported for this statement: "+w+" MySQL will reject this statement with ERROR 1846. Remove ALGORITHM=INPLACE (it runs INSTANT without it).")
+			}
+		}
+		result.Classification = runs
 		if result.Classification.Algorithm != natural.Algorithm || result.Classification.Lock != natural.Lock {
 			alignRequestedSubOps(result.Classification, input.Parsed.SubOperations, result.SubOpResults, input.Meta)
 		}
@@ -733,6 +745,16 @@ func analyzeDDL(input Input, result *Result) {
 
 	// Warn when an explicit ALGORITHM=/LOCK= request conflicts with what the operation supports.
 	checkRequestedAlgorithmLock(input.Parsed, natural, result)
+	if requestRejected {
+		// The "more expensive than necessary" advice would imply that the statement runs.
+		kept := result.Warnings[:0]
+		for _, w := range result.Warnings {
+			if !strings.Contains(w, "forces a more expensive mode") {
+				kept = append(kept, w)
+			}
+		}
+		result.Warnings = kept
+	}
 	if w := instantFKRenameBugWarning(input.Parsed, input.Meta); w != "" {
 		// "MySQL will reject this statement" would be wrong: the change is applied.
 		kept := result.Warnings[:0]
@@ -1641,24 +1663,39 @@ func applyVirtualColumnRules(c DDLClassification, subOps []parser.SubOperation, 
 	}
 	copyCls := DDLClassification{Algorithm: AlgoCopy, Lock: LockShared, RebuildsTable: true}
 
+	// Only a plain (non-unique, column-based) ADD INDEX and a DROP of a known non-unique
+	// BTREE index were measured as combinable INPLACE with a virtual ADD/DROP; anything else
+	// (unique, FULLTEXT/SPATIAL, functional index, CHECK, unknown index, partitioned table,
+	// a positional virtual ADD next to another action) is treated as COPY.
+	partitioned := meta != nil && strings.Contains(strings.ToUpper(meta.CreateTable), "PARTITION BY")
 	hasVirtualOp, other := false, ""
+	setOther := func(what string) {
+		if other == "" {
+			other = what
+		}
+	}
 	for _, s := range subOps {
 		switch {
 		case isVirtualOp(s):
 			hasVirtualOp = true
 			if s.Op == parser.AddColumn && !s.OnlyGeneratedColumns {
-				other = "an ADD COLUMN of a regular column"
+				setOther("an ADD COLUMN of a regular column")
 			}
-		case s.Op == parser.AddIndex && !s.IsUniqueIndex, s.Op == parser.DropIndex:
+			if s.Op == parser.AddColumn && s.IsFirstAfter && len(subOps) > 1 {
+				setOther("another change (the VIRTUAL column is added with FIRST/AFTER)")
+			}
+		case !partitioned && s.Op == parser.AddIndex && !s.IsUniqueIndex && len(s.IndexColumns) > 0:
+		case !partitioned && s.Op == parser.DropIndex && plainIndex(meta, s.IndexName):
 		default:
-			if other == "" {
-				other = string(s.Op)
-			}
+			setOther(strings.ReplaceAll(string(s.Op), "_", " "))
 		}
+	}
+	if hasVirtualOp && partitioned && len(subOps) > 1 {
+		setOther("another change on a partitioned table")
 	}
 	if hasVirtualOp && other != "" {
 		copyCls.Notes = "ADD/DROP of a VIRTUAL column combined with another change: COPY (INPLACE is rejected)."
-		return copyCls, fmt.Sprintf("Adding or dropping a VIRTUAL generated column together with %s cannot run INPLACE (MySQL ERROR 1846); the table is copied with writes blocked. Run the VIRTUAL column change as a separate ALTER to keep the other change online.", other)
+		return copyCls, fmt.Sprintf("Adding or dropping a VIRTUAL generated column together with %s cannot run INPLACE (MySQL ERROR 1846); the table is copied with writes blocked. Running the two changes as separate ALTERs avoids the copy (on MySQL 8.0, do the regular-column change first).", other)
 	}
 
 	if v.Major == 8 && v.Minor == 0 && tableHasVirtualColumn(meta) {
@@ -1672,6 +1709,20 @@ func applyVirtualColumnRules(c DDLClassification, subOps []parser.SubOperation, 
 		}
 	}
 	return c, ""
+}
+
+// plainIndex reports whether name is a known non-unique BTREE index of the table.
+func plainIndex(meta *mysql.TableMetadata, name string) bool {
+	if meta == nil {
+		return false
+	}
+	for _, ix := range meta.Indexes {
+		if strings.EqualFold(ix.Name, name) {
+			t := strings.ToUpper(ix.Type)
+			return ix.NonUnique && (t == "" || t == "BTREE")
+		}
+	}
+	return false
 }
 
 // tableHasVirtualColumn reports whether the table metadata has a VIRTUAL generated column.

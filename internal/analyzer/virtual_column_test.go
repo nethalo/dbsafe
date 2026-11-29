@@ -73,9 +73,12 @@ func checkVirtual(t *testing.T, sql string, v mysql.ServerVersion, hasVirtual bo
 		if c.Lock != LockShared {
 			t.Errorf("%s: lock = %s, want SHARED", sql, c.Lock)
 		}
+		// When the VIRTUAL rule forced the COPY, every sub-operation shows COPY; when another
+		// operation already forced it, sub-operations keep their own verdict (none INSTANT).
+		forcedByRule := hasWarning(r, "VIRTUAL generated column")
 		for i, sr := range r.SubOpResults {
-			if sr.Classification.Algorithm == AlgoInstant {
-				t.Errorf("%s: sub-op %d (%s) INSTANT inside a COPY statement", sql, i, sr.Op)
+			if (forcedByRule && sr.Classification.Algorithm != AlgoCopy) || sr.Classification.Algorithm == AlgoInstant {
+				t.Errorf("%s: sub-op %d (%s) = %s inside a COPY statement (forced by the VIRTUAL rule: %v)", sql, i, sr.Op, sr.Classification.Algorithm, forcedByRule)
 			}
 		}
 	}
@@ -171,4 +174,59 @@ func TestVirtualColumn_WarningAndSuggestedDDL(t *testing.T) {
 
 func containsFold(s, sub string) bool {
 	return strings.Contains(strings.ToUpper(s), strings.ToUpper(sub))
+}
+
+// Silent-failure review follow-ups.
+func TestVirtualColumn_ReviewFollowUps(t *testing.T) {
+	// An explicit ALGORITHM=INPLACE skips INSTANT: where the rules apply MySQL rejects it
+	// (measured: ERROR 1846). dbsafe must say so, not "runs INPLACE".
+	for _, tc := range []struct {
+		sql        string
+		v          mysql.ServerVersion
+		hasVirtual bool
+	}{
+		{"ALTER TABLE tv ADD COLUMN v2 INT AS (age*2) VIRTUAL, ADD COLUMN n INT, ALGORITHM=INPLACE", v8_0_35, false},
+		{"ALTER TABLE tv ADD COLUMN v2 INT AS (age*2) VIRTUAL, ADD COLUMN n INT, ALGORITHM=INPLACE", v8_4_0, false},
+		{"ALTER TABLE tv DROP COLUMN age, ALGORITHM=INPLACE", v8_0_35, true},
+		{"ALTER TABLE tv ADD COLUMN n INT FIRST, ALGORITHM=INPLACE", v8_0_35, true},
+	} {
+		r := Analyze(virtualInput(t, tc.sql, tc.v, tc.hasVirtual))
+		if !hasWarning(r, "MySQL will reject") || hasWarning(r, "more expensive mode") {
+			t.Errorf("%s on %s: warnings %v, want a rejection and no 'more expensive' advice", tc.sql, tc.v.String(), r.Warnings)
+		}
+		if r.Classification.Algorithm == AlgoInplace {
+			t.Errorf("%s on %s: reported INPLACE, which MySQL rejects", tc.sql, tc.v.String())
+		}
+	}
+	// Not affected: 8.4 with a virtual table, and statements outside the rules.
+	r := Analyze(virtualInput(t, "ALTER TABLE tv DROP COLUMN age, ALGORITHM=INPLACE", v8_4_0, true))
+	if r.Classification.Algorithm != AlgoInplace || hasWarning(r, "MySQL will reject") {
+		t.Errorf("8.4: %s warnings %v", r.Classification.Algorithm, r.Warnings)
+	}
+
+	// Not proven safe next to a virtual ADD/DROP: unknown or unique index drop, functional
+	// index, partitioned table, positional virtual add with another action.
+	in := virtualInput(t, "ALTER TABLE tv ADD COLUMN v2 INT AS (age*2) VIRTUAL, DROP INDEX uq", v8_0_35, false)
+	in.Meta.Indexes = append(in.Meta.Indexes, mysql.IndexInfo{Name: "uq", Columns: []string{"x"}, NonUnique: false})
+	if c := Analyze(in).Classification; c.Algorithm != AlgoCopy {
+		t.Errorf("DROP of a UNIQUE index: %s, want COPY", c.Algorithm)
+	}
+	for _, sql := range []string{
+		"ALTER TABLE tv ADD COLUMN v2 INT AS (age*2) VIRTUAL, DROP CHECK c1",
+		"ALTER TABLE tv ADD COLUMN v2 INT AS (age*2) VIRTUAL, ADD INDEX fx ((age*2))",
+		"ALTER TABLE tv ADD COLUMN v2 INT AS (age*2) VIRTUAL FIRST, ADD INDEX ix (name)",
+	} {
+		checkVirtual(t, sql, v8_4_0, false, vCopy)
+	}
+	in = virtualInput(t, "ALTER TABLE tv ADD COLUMN v2 INT AS (age*2) VIRTUAL, ADD INDEX ix (name)", v8_4_0, false)
+	in.Meta.CreateTable += "\n/*!50100 PARTITION BY HASH (`id`) PARTITIONS 4 */"
+	if c := Analyze(in).Classification; c.Algorithm != AlgoCopy {
+		t.Errorf("partitioned table: %s, want COPY", c.Algorithm)
+	}
+
+	// The warning uses words, not internal operation names.
+	r = Analyze(virtualInput(t, "ALTER TABLE tv ADD COLUMN v2 INT AS (age*2) VIRTUAL, MODIFY COLUMN name VARCHAR(200)", v8_0_35, false))
+	if hasWarning(r, "MODIFY_COLUMN") || !hasWarning(r, "MODIFY COLUMN") {
+		t.Errorf("Warnings = %v, want readable operation names", r.Warnings)
+	}
 }
