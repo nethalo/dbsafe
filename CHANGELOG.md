@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and 
 ## [Unreleased]
 
 ### Fixed
-- Tables with a FULLTEXT index: adding or dropping a column (even where it would be INSTANT) and any change that rebuilds the table copy the table with writes blocked; dbsafe reported INSTANT or INPLACE with `LOCK=NONE`. Tables with a SPATIAL index: a rebuild blocks writes (`LOCK=NONE` rejected) and `DROP COLUMN` is not INSTANT. Verified on MySQL 8.0.28, 8.0.46 and 8.4.13 (#79)
+- Tables with a FULLTEXT index: adding or dropping a column (even where it would be INSTANT) and any change that rebuilds the table copy the table with writes blocked; dbsafe reported INSTANT or INPLACE with `LOCK=NONE`. Tables with a SPATIAL index: a rebuild blocks writes (`LOCK=NONE` rejected). A second FULLTEXT index no longer reported as a table copy (only the first rebuilds). `CHANGE COLUMN` that only flips `NULL`/`NOT NULL` rebuilds the table on any table; dbsafe reported INSTANT. Verified on MySQL 8.0.28, 8.0.46 and 8.4.13 (#79)
 
 ## [0.6.8] - 2026-11-29
 

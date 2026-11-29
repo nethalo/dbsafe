@@ -96,7 +96,7 @@ type SubOperation struct {
 	NewColumnName     string   // RENAME COLUMN new name
 	NewColumnType     string   // CHANGE/MODIFY COLUMN base type
 	NewColumnCharset  string   // MODIFY/CHANGE COLUMN explicit CHARACTER SET
-	NewColumnNullable *bool    // MODIFY COLUMN NULL/NOT NULL
+	NewColumnNullable *bool    // MODIFY/CHANGE COLUMN NULL/NOT NULL
 	IsFirstAfter      bool     // ADD/MODIFY/CHANGE COLUMN ... FIRST|AFTER
 	IndexName         string   // ADD/DROP INDEX, ADD FK, RENAME INDEX
 	IndexColumns      []string // ADD PRIMARY KEY / ADD INDEX columns
@@ -142,7 +142,7 @@ type ParsedSQL struct {
 	NewColumnName      string         // for CHANGE COLUMN
 	NewColumnType      string         // for CHANGE/MODIFY COLUMN: the new column type (e.g. "decimal(14,4)")
 	NewColumnCharset   string         // for MODIFY/CHANGE COLUMN: explicit CHARACTER SET clause if present (lowercase)
-	NewColumnNullable  *bool          // for MODIFY COLUMN: nil=unspecified, *true=NULL, *false=NOT NULL
+	NewColumnNullable  *bool          // for MODIFY/CHANGE COLUMN: nil=unspecified, *true=NULL, *false=NOT NULL
 	ColumnDef          string         // full column definition for ADD COLUMN
 	IsFirstAfter       bool           // ADD/MODIFY/CHANGE COLUMN ... FIRST or AFTER
 	IndexName          string         // for ADD/DROP INDEX
@@ -607,6 +607,7 @@ func extractAlterOpDetails(opt sqlparser.AlterOption) SubOperation {
 			subOp.NewColumnCharset = strings.ToLower(o.NewColDefinition.Type.Charset.Name)
 			subOp.NewColumnBinary = o.NewColDefinition.Type.Charset.Binary
 			if opts := o.NewColDefinition.Type.Options; opts != nil {
+				subOp.NewColumnNullable = opts.Null
 				subOp.NewColumnCollation = strings.ToLower(opts.Collate)
 				subOp.HasAutoIncrement = opts.Autoincrement
 				if opts.As != nil {

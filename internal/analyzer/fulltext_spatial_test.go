@@ -5,7 +5,10 @@ package analyzer
 //   - a table with a FULLTEXT index: ADD/DROP of a regular column (even where it would be
 //     INSTANT) and any table rebuild (NOT NULL, type change, FORCE) are COPY;
 //   - a table with a SPATIAL index: a table rebuild runs INPLACE but LOCK=NONE is rejected
-//     (writes blocked), and DROP COLUMN is not INSTANT; a trailing ADD COLUMN stays INSTANT;
+//     (writes blocked); INSTANT operations stay INSTANT (DROP of an indexed column is never
+//     INSTANT, on any table);
+//   - only the first FULLTEXT index rebuilds; a second one is INPLACE/SHARED, no rebuild;
+//   - CHANGE COLUMN that only flips NULL/NOT NULL rebuilds INPLACE, on any table;
 //   - operations that do not rebuild (SET DEFAULT, RENAME COLUMN, VARCHAR extension, ENUM
 //     append, ADD/DROP/RENAME INDEX, ADD of a VIRTUAL column) are unaffected.
 
@@ -28,6 +31,9 @@ func TestFulltextTable(t *testing.T) {
 		"ALTER TABLE tv ADD COLUMN n INT FIRST",
 		"ALTER TABLE tv DROP COLUMN age",
 		"ALTER TABLE tv MODIFY COLUMN age INT NOT NULL",
+		"ALTER TABLE tv CHANGE COLUMN age age INT NOT NULL",
+		"ALTER TABLE tv ADD COLUMN n INT, DROP COLUMN age",
+		"ALTER TABLE tv ADD COLUMN n INT, ADD FULLTEXT INDEX ft2 (name)",
 		"ALTER TABLE tv MODIFY COLUMN age BIGINT",
 		"ALTER TABLE tv FORCE",
 		"ALTER TABLE tv ADD COLUMN n INT, ADD INDEX kn (x)",
@@ -63,6 +69,14 @@ func TestFulltextTable(t *testing.T) {
 				t.Errorf("%s on %s: %s, want %s", u.sql, v.String(), c.Algorithm, u.want)
 			}
 		}
+		// A second FULLTEXT index does not rebuild (only the first adds FTS_DOC_ID).
+		r0 := Analyze(indexedInput(t, "ALTER TABLE tv ADD FULLTEXT INDEX ft2 (name)", v, "FULLTEXT"))
+		if c := r0.Classification; c.Algorithm != AlgoInplace || c.Lock != LockShared || c.RebuildsTable {
+			t.Errorf("second FULLTEXT on %s: %s/%s/rebuild=%v, want INPLACE/SHARED/no rebuild", v.String(), c.Algorithm, c.Lock, c.RebuildsTable)
+		}
+		if hasWarning(r0, "ERROR 1846") {
+			t.Errorf("second FULLTEXT on %s must not claim a rejection: %v", v.String(), r0.Warnings)
+		}
 		// An explicit ALGORITHM=INSTANT/INPLACE on a forced COPY is rejected.
 		r := Analyze(indexedInput(t, "ALTER TABLE tv ADD COLUMN n INT, ALGORITHM=INSTANT", v, "FULLTEXT"))
 		if !hasWarning(r, "Requested ALGORITHM=INSTANT is not supported") {
@@ -91,7 +105,11 @@ func TestSpatialTable(t *testing.T) {
 	}{
 		{"ALTER TABLE tv ADD COLUMN n INT", want{AlgoInstant, LockNone, false}, want{AlgoInstant, LockNone, false}, want{AlgoInstant, LockNone, false}},
 		{"ALTER TABLE tv ADD COLUMN n INT FIRST", shared, want{AlgoInstant, LockNone, false}, want{AlgoInstant, LockNone, false}},
-		{"ALTER TABLE tv DROP COLUMN age", shared, shared, shared},
+		{"ALTER TABLE tv DROP COLUMN age", shared, want{AlgoInstant, LockNone, false}, want{AlgoInstant, LockNone, false}},
+		{"ALTER TABLE tv DROP COLUMN x", shared, shared, shared}, // x is indexed: never INSTANT
+		{"ALTER TABLE tv ADD COLUMN n INT, DROP COLUMN x", shared, shared, shared},
+		{"ALTER TABLE tv CHANGE COLUMN age age INT NOT NULL", shared, shared, shared},
+		{"ALTER TABLE tv ADD FULLTEXT INDEX ft2 (name)", shared, shared, shared}, // first FULLTEXT rebuilds
 		{"ALTER TABLE tv MODIFY COLUMN age INT NOT NULL", shared, shared, shared},
 		{"ALTER TABLE tv FORCE", shared, shared, shared},
 		{"ALTER TABLE tv ADD COLUMN n INT, ADD INDEX kn (x)", shared, shared, shared},
@@ -107,6 +125,12 @@ func TestSpatialTable(t *testing.T) {
 			if c := r.Classification; c.Algorithm != tc.w.algo || c.Lock != tc.w.lock || c.RebuildsTable != tc.w.rebuild {
 				t.Errorf("%s on %s: %s/%s/rebuild=%v, want %s/%s/rebuild=%v", tt.sql, tc.v.String(), c.Algorithm, c.Lock, c.RebuildsTable, tc.w.algo, tc.w.lock, tc.w.rebuild)
 			}
+			// The per-sub-operation breakdown never claims less than the statement does.
+			for i, sr := range r.SubOpResults {
+				if sc := sr.Classification; tc.w.algo == AlgoInplace && (sc.Algorithm == AlgoInstant || sc.Lock != tc.w.lock) {
+					t.Errorf("%s on %s: sub-op %d = %s/%s inside an %s/%s statement", tt.sql, tc.v.String(), i, sc.Algorithm, sc.Lock, tc.w.algo, tc.w.lock)
+				}
+			}
 		}
 	}
 	// LOCK=NONE on a spatial rebuild is rejected; ALGORITHM=INPLACE on a spatial ADD COLUMN
@@ -118,5 +142,38 @@ func TestSpatialTable(t *testing.T) {
 	r = Analyze(indexedInput(t, "ALTER TABLE tv ADD COLUMN n INT, ALGORITHM=INPLACE", v8_0_35, "SPATIAL"))
 	if c := r.Classification; c.Algorithm != AlgoInplace || c.Lock != LockShared || !c.RebuildsTable {
 		t.Errorf("requested INPLACE on a spatial table: %s/%s/rebuild=%v, want INPLACE/SHARED/rebuild", c.Algorithm, c.Lock, c.RebuildsTable)
+	}
+	if !hasWarning(r, "SPATIAL") {
+		t.Errorf("requested INPLACE on a spatial table must explain the lock: %v", r.Warnings)
+	}
+}
+
+// TestChangeColumnNullability: CHANGE COLUMN that keeps the type but flips NULL/NOT NULL
+// rebuilds the table INPLACE on any table (verified on 8.0.28, 8.0.46, 8.4.13). Without
+// NULL/NOT NULL, or when it matches the current column, nothing changes.
+func TestChangeColumnNullability(t *testing.T) {
+	for _, v := range []mysql.ServerVersion{v8_0_28, v8_0_35, v8_4_0} {
+		for _, sql := range []string{
+			"ALTER TABLE tv CHANGE COLUMN age age INT NOT NULL",
+			"ALTER TABLE tv CHANGE COLUMN AGE age2 int NOT NULL",
+			"ALTER TABLE tv ADD COLUMN n INT, CHANGE COLUMN age age INT NOT NULL",
+		} {
+			c := Analyze(virtualInput(t, sql, v, false)).Classification
+			if c.Algorithm != AlgoInplace || c.Lock != LockNone || !c.RebuildsTable {
+				t.Errorf("%s on %s: %s/%s/rebuild=%v, want INPLACE/NONE/rebuild", sql, v.String(), c.Algorithm, c.Lock, c.RebuildsTable)
+			}
+		}
+		for _, sql := range []string{
+			"ALTER TABLE tv CHANGE COLUMN age age2 INT NULL",
+			"ALTER TABLE tv CHANGE COLUMN age age2 INT",
+		} {
+			if c := Analyze(virtualInput(t, sql, v, false)).Classification; c.RebuildsTable {
+				t.Errorf("%s on %s: rebuild=%v, want no rebuild (nullability unchanged)", sql, v.String(), c.RebuildsTable)
+			}
+		}
+		// A type change stays COPY.
+		if c := Analyze(virtualInput(t, "ALTER TABLE tv CHANGE COLUMN age age BIGINT NOT NULL", v, false)).Classification; c.Algorithm != AlgoCopy {
+			t.Errorf("type change on %s: %s, want COPY", v.String(), c.Algorithm)
+		}
 	}
 }

@@ -15,17 +15,19 @@ import (
 )
 
 // TestIntegration_FulltextSpatial_MatchesServer (issue #79): on a table with a FULLTEXT or
-// SPATIAL index, dbsafe's algorithm (and lock, for INPLACE) must be accepted, every cheaper
+// SPATIAL index (and on a plain table, for the CHANGE nullability and FULLTEXT cases), dbsafe's algorithm (and lock, for INPLACE) must be accepted, every cheaper
 // algorithm rejected, LOCK=NONE rejected when dbsafe says SHARED, and RebuildsTable must
 // match the server (InnoDB TABLE_ID).
 func TestIntegration_FulltextSpatial_MatchesServer(t *testing.T) {
 	tables := map[string]string{
 		"fulltext": "CREATE TABLE %s (id INT PRIMARY KEY AUTO_INCREMENT, body TEXT, name VARCHAR(50), age INT, e ENUM('a','b'), KEY ka (age), FULLTEXT KEY ft (body)) ENGINE=InnoDB",
 		"spatial":  "CREATE TABLE %s (id INT PRIMARY KEY AUTO_INCREMENT, body TEXT, name VARCHAR(50), age INT, e ENUM('a','b'), pt POINT NOT NULL SRID 0, KEY ka (age), SPATIAL KEY sp (pt)) ENGINE=InnoDB",
+		"plain":    "CREATE TABLE %s (id INT PRIMARY KEY AUTO_INCREMENT, body TEXT, name VARCHAR(50), age INT, e ENUM('a','b'), KEY ka (age)) ENGINE=InnoDB",
 	}
 	inserts := map[string]string{
 		"fulltext": "INSERT INTO %s (body, name, age, e) VALUES ('a b', 'x', 1, 'a'), ('c d', 'y', 2, 'b')",
 		"spatial":  "INSERT INTO %s (body, name, age, e, pt) VALUES ('a b', 'x', 1, 'a', POINT(1, 1)), ('c d', 'y', 2, 'b', POINT(2, 2))",
+		"plain":    "INSERT INTO %s (body, name, age, e) VALUES ('a b', 'x', 1, 'a'), ('c d', 'y', 2, 'b')",
 	}
 	specs := []string{
 		"ADD COLUMN n INT",
@@ -42,12 +44,18 @@ func TestIntegration_FulltextSpatial_MatchesServer(t *testing.T) {
 		"FORCE",
 		"ADD COLUMN v INT AS (age * 2) VIRTUAL",
 		"ADD COLUMN n INT, ADD INDEX kn (name)",
+		"CHANGE COLUMN age age INT NOT NULL",
+		"DROP COLUMN e",
+		"ADD COLUMN n INT, DROP COLUMN e",
+		"ADD COLUMN n INT, DROP COLUMN age",
+		"ADD FULLTEXT INDEX ft2 (name)",
+		"ADD COLUMN n INT, ADD FULLTEXT INDEX ft2 (name)",
 	}
 	order := []analyzer.Algorithm{analyzer.AlgoInstant, analyzer.AlgoInplace, analyzer.AlgoCopy}
 
 	forEachServer(t, func(t *testing.T, db *sql.DB, version mysql.ServerVersion) {
 		const table = "index_type_test"
-		for _, kind := range []string{"fulltext", "spatial"} {
+		for _, kind := range []string{"fulltext", "spatial", "plain"} {
 			for _, spec := range specs {
 				t.Run(kind+"/"+spec, func(t *testing.T) {
 					reset := func() {
