@@ -648,8 +648,6 @@ func analyzeDDL(input Input, result *Result) {
 		result.MethodRationale = ptOSCTriggerRationale
 	}
 
-	// gh-ost cannot operate on tables with foreign key constraints (child or parent side).
-	// The atomic rename at cutover breaks FK relationships. Override to pt-osc.
 	// gh-ost does not recognize RENAME COLUMN and would silently leave the renamed column empty.
 	if result.Method == ExecGhost && hasSubOp(input.Parsed, parser.RenameColumn) {
 		result.Method = ExecPtOSC
@@ -657,6 +655,8 @@ func analyzeDDL(input Input, result *Result) {
 		result.MethodRationale = ptOSCRenameColumnRationale
 	}
 
+	// gh-ost cannot operate on tables with foreign key constraints (child or parent side).
+	// The atomic rename at cutover breaks FK relationships. Override to pt-osc.
 	if result.Method == ExecGhost && (len(input.Meta.ForeignKeys) > 0 || len(input.Meta.InboundForeignKeys) > 0) {
 		result.Method = ExecPtOSC
 		result.AlternativeMethod = ""
