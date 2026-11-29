@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and 
 
 ## [Unreleased]
 
+## [0.6.7] - 2026-11-29
+
 ### Fixed
 - Moving a column with `MODIFY`/`CHANGE ... FIRST/AFTER` is never INSTANT and always rebuilds the table. dbsafe reported a cheaper result when the type change itself was cheap (VARCHAR extension → no rebuild, ENUM append → INSTANT) and ignored the reorder of `CHANGE COLUMN` and of compound `ALTER`s. Moving a regular column without changing its type is now INPLACE with a rebuild (concurrent writes allowed); a real type or character set change is COPY; a generated column move is reported as COPY (exact on 8.0; 8.4 can be cheaper, see #75). Verified on MySQL 8.0.28, 8.0.29, 8.0.46 and 8.4.13 (#65)
 - The suggested DDL and the gh-ost / pt-osc `--alter` spec could silently change the user's own text: removing `ALGORITHM=`/`LOCK=` options also matched inside string literals, so `COMMENT 'x, lock none'` became `COMMENT 'x'`. Quotes, quoted identifiers and comments are now left untouched (#68)
