@@ -13,6 +13,8 @@ services:
       MYSQL_PASSWORD: test_password
     ports:
       - "13306:3306"
+    volumes:
+      - ./test/grant-process.sql:/docker-entrypoint-initdb.d/grant-process.sql:ro
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-ptest_root_password"]
       interval: 5s
@@ -34,11 +36,33 @@ services:
       - "13307:3306"
     volumes:
       - ./test/mysql84.cnf:/etc/mysql/conf.d/mysql84.cnf:ro
+      - ./test/grant-process.sql:/docker-entrypoint-initdb.d/grant-process.sql:ro
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-ptest_root_password"]
       interval: 5s
       timeout: 3s
       retries: 10
+
+  # MySQL 8.0.28: last release where INSTANT ADD COLUMN only supports trailing columns
+  mysql-8028:
+    image: mysql:8.0.28
+    platform: linux/amd64
+    environment:
+      MYSQL_ROOT_PASSWORD: test_root_password
+      MYSQL_DATABASE: testdb
+      MYSQL_USER: dbsafe
+      MYSQL_PASSWORD: test_password
+    ports:
+      - "13313:3306"
+    volumes:
+      - ./test/grant-process.sql:/docker-entrypoint-initdb.d/grant-process.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-ptest_root_password"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    tmpfs:
+      - /var/lib/mysql:size=1G
 
   # Percona Server 8.0
   percona:

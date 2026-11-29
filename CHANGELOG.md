@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+- `ADD COLUMN ... FIRST/AFTER` on MySQL 8.0.12–8.0.28 inside a compound `ALTER` was reported as `INSTANT` (with a suggested `ALGORITHM=INSTANT` DDL that MySQL rejects). Positional `ADD COLUMN` on those versions is now `INPLACE` with a table rebuild both alone and in compound `ALTER`s; previously the single-operation case also under-reported the rebuild. Verified on MySQL 8.0.20, 8.0.28, 8.0.29 and 8.4.13 (#61)
+
 ## [0.6.5] - 2026-11-29
 
 ### Fixed

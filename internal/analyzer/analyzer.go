@@ -902,7 +902,8 @@ func classifySubOp(subOp parser.SubOperation, meta *mysql.TableMetadata, fkCheck
 		cls = DDLClassification{Algorithm: AlgoInplace, Lock: LockShared, RebuildsTable: true,
 			Notes: "ADD COLUMN with AUTO_INCREMENT: INPLACE with SHARED lock minimum. Full table rebuild required."}
 	} else {
-		cls = ClassifyDDL(subOp.Op, v.Major, v.Minor, v.EffectivePatch())
+		patch := v.EffectivePatch()
+		cls = adjustForColumnPosition(ClassifyDDL(subOp.Op, v.Major, v.Minor, patch), subOp.Op, subOp.IsFirstAfter, v.Major, v.Minor, patch)
 	}
 
 	switch subOp.Op {

@@ -68,7 +68,7 @@ start_containers() {
         docker-compose -f docker-compose.test.yml down -v
     fi
 
-    print_info "Starting 7 MySQL containers (this may take a minute)..."
+    print_info "Starting 8 MySQL containers (this may take a minute)..."
     docker-compose -f docker-compose.test.yml up -d
 
     print_success "Containers started"
