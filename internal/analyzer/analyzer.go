@@ -38,6 +38,11 @@ const ptOSCTriggerRationale = "gh-ost cannot operate on tables with existing tri
 	"during the shadow table population, causing data corruption or errors. " +
 	"pt-online-schema-change supports --preserve-triggers to safely migrate tables that have triggers."
 
+// ptOSCRenameColumnRationale explains why gh-ost cannot run an ALTER with RENAME COLUMN.
+const ptOSCRenameColumnRationale = "gh-ost only detects column renames written as CHANGE COLUMN old new <type>; " +
+	"with RENAME COLUMN it copies only the columns whose names match, so the renamed column would be " +
+	"left empty (NULL or its default) without an error. pt-online-schema-change handles RENAME COLUMN."
+
 // ptOSCForeignKeyRationale explains why gh-ost cannot be used on tables with foreign keys.
 const ptOSCForeignKeyRationale = "gh-ost cannot operate on tables that have foreign key constraints " +
 	"(either as a child or parent table). It creates a shadow table and performs an atomic rename at " +
@@ -645,6 +650,13 @@ func analyzeDDL(input Input, result *Result) {
 
 	// gh-ost cannot operate on tables with foreign key constraints (child or parent side).
 	// The atomic rename at cutover breaks FK relationships. Override to pt-osc.
+	// gh-ost does not recognize RENAME COLUMN and would silently leave the renamed column empty.
+	if result.Method == ExecGhost && hasSubOp(input.Parsed, parser.RenameColumn) {
+		result.Method = ExecPtOSC
+		result.AlternativeMethod = ""
+		result.MethodRationale = ptOSCRenameColumnRationale
+	}
+
 	if result.Method == ExecGhost && (len(input.Meta.ForeignKeys) > 0 || len(input.Meta.InboundForeignKeys) > 0) {
 		result.Method = ExecPtOSC
 		result.AlternativeMethod = ""
@@ -690,7 +702,14 @@ func analyzeDDL(input Input, result *Result) {
 	// Warn when an explicit ALGORITHM=/LOCK= request conflicts with what the operation supports.
 	checkRequestedAlgorithmLock(input.Parsed, result)
 	if w := instantFKRenameBugWarning(input.Parsed, input.Meta); w != "" {
-		result.Warnings = append(result.Warnings, w)
+		// "MySQL will reject this statement" would be wrong: the change is applied.
+		kept := result.Warnings[:0]
+		for _, old := range result.Warnings {
+			if !strings.HasPrefix(old, "Requested ALGORITHM=INSTANT is not supported") {
+				kept = append(kept, old)
+			}
+		}
+		result.Warnings = append(kept, w)
 	}
 
 	// Generate rollback SQL — not for a statement MySQL rejects: there is nothing to undo.
@@ -1291,6 +1310,19 @@ func instantFKRenameBugWarning(p *parser.ParsedSQL, meta *mysql.TableMetadata) s
 		return ""
 	}
 	return fmt.Sprintf("MySQL bug: with ALGORITHM=INSTANT this statement fails with a misleading ERROR 1146 (\"table doesn't exist\") but still renames '%s' and adds the column. Remove ALGORITHM=INSTANT; if it already ran, check SHOW CREATE TABLE before retrying.", renamed)
+}
+
+// hasSubOp reports whether the statement (single or compound) contains an operation op.
+func hasSubOp(p *parser.ParsedSQL, op parser.DDLOperation) bool {
+	if p.DDLOp == op {
+		return true
+	}
+	for _, s := range p.SubOperations {
+		if s.Op == op {
+			return true
+		}
+	}
+	return false
 }
 
 // quoteIdent backtick-quotes a MySQL identifier, doubling embedded backticks, so a name

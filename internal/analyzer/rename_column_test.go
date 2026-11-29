@@ -101,7 +101,7 @@ func TestRenameColumn_Classification(t *testing.T) {
 		// CHANGE COLUMN used as a rename follows the same FOREIGN KEY rule (measured: 1846).
 		{"ALTER TABLE tr CHANGE COLUMN id id2 INT", v8_0_35, inplace, ""},
 		{"ALTER TABLE tr CHANGE COLUMN id id2 INT, ADD INDEX k2 (a)", v8_0_35, inplace, ""},
-		{"ALTER TABLE tr CHANGE COLUMN id ID INT", v8_0_35, instant, ""},
+		{"ALTER TABLE tr CHANGE COLUMN c C INT", v8_0_35, instant, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.v.String()+"/"+tt.sql, func(t *testing.T) {
@@ -203,5 +203,29 @@ func TestRenameColumn_InstantFKBugWarning(t *testing.T) {
 		if got := hasWarning(r, "ERROR 1146"); got != tc.want {
 			t.Errorf("%s: bug warning = %v, want %v (warnings %v)", tc.sql, got, tc.want, r.Warnings)
 		}
+		if tc.want && hasWarning(r, "MySQL will reject") {
+			t.Errorf("%s: contradictory 'will reject' warning kept: %v", tc.sql, r.Warnings)
+		}
+	}
+}
+
+// gh-ost silently empties a column renamed with RENAME COLUMN: never recommend it then.
+func TestRenameColumn_LargeTableUsesPtOSC(t *testing.T) {
+	in := renameInput(t, "ALTER TABLE tr RENAME COLUMN c TO c2, MODIFY COLUMN a BIGINT", v8_0_35)
+	in.Meta.InboundForeignKeys = nil
+	in.Meta.DataLength = 5 << 30
+	r := Analyze(in)
+	if r.Classification.Algorithm != AlgoCopy {
+		t.Fatalf("algorithm = %s, want COPY", r.Classification.Algorithm)
+	}
+	if r.Method != ExecPtOSC || r.AlternativeMethod == ExecGhost || strings.Contains(r.ExecutionCommand, "gh-ost") {
+		t.Errorf("method = %s (alt %s), command %q; want pt-online-schema-change only", r.Method, r.AlternativeMethod, r.ExecutionCommand)
+	}
+	// The same statement written with CHANGE COLUMN may use gh-ost.
+	in = renameInput(t, "ALTER TABLE tr CHANGE COLUMN c c2 INT, MODIFY COLUMN a BIGINT", v8_0_35)
+	in.Meta.InboundForeignKeys = nil
+	in.Meta.DataLength = 5 << 30
+	if r := Analyze(in); r.Method != ExecGhost {
+		t.Errorf("CHANGE COLUMN rename: method = %s, want gh-ost", r.Method)
 	}
 }
