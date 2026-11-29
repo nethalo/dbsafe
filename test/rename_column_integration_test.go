@@ -55,7 +55,10 @@ func TestIntegration_RenameColumn_MatchesServer(t *testing.T) {
 				defer cleanup()
 
 				stmt := fmt.Sprintf("ALTER TABLE %s %s", table, spec)
-				r := analyzeOnServer(t, db, version, table, stmt)
+				r := analyzeOnServer(t, db, version, table, stmt+", ALGORITHM=INSTANT")
+				if spec != "RENAME COLUMN id TO id2, ADD COLUMN n INT" {
+					r = analyzeOnServer(t, db, version, table, stmt)
+				}
 				c := r.Classification
 				for _, w := range r.Warnings {
 					if strings.Contains(w, "could not be fully parsed") {
@@ -71,11 +74,18 @@ func TestIntegration_RenameColumn_MatchesServer(t *testing.T) {
 					var me *mysqldrv.MySQLError
 					switch {
 					case errors.As(err, &me) && (me.Number == 1845 || me.Number == 1846):
-					case errors.As(err, &me) && me.Number == 1146:
+					case algo == analyzer.AlgoInstant && spec == "RENAME COLUMN id TO id2, ADD COLUMN n INT" &&
+						errors.As(err, &me) && me.Number == 1146:
 						// MySQL 8.0/8.4 bug: renaming an FK-referenced column together with
 						// ADD COLUMN under ALGORITHM=INSTANT fails with a bogus "table doesn't
-						// exist" but leaves the rename applied. It is still a rejection; restore
-						// the table before running dbsafe's verdict.
+						// exist" but leaves the rename applied. Confirm it, then restore.
+						var n int
+						if err := db.QueryRow("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='testdb' AND TABLE_NAME=? AND COLUMN_NAME='id2'", table).Scan(&n); err != nil || n != 1 {
+							t.Errorf("1146 without the rename applied (n=%d, err=%v): not the known MySQL bug", n, err)
+						}
+						if !hasWarningText(r.Warnings, "ERROR 1146") {
+							t.Errorf("dbsafe did not warn about the MySQL bug: %v", r.Warnings)
+						}
 						reset()
 					default:
 						t.Errorf("ALGORITHM=%s: got err=%v, want 1845/1846 (dbsafe says %s is the cheapest)", algo, err, c.Algorithm)
@@ -97,4 +107,13 @@ func TestIntegration_RenameColumn_MatchesServer(t *testing.T) {
 			})
 		}
 	})
+}
+
+func hasWarningText(ws []string, sub string) bool {
+	for _, w := range ws {
+		if strings.Contains(w, sub) {
+			return true
+		}
+	}
+	return false
 }

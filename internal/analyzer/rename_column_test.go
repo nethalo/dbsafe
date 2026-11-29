@@ -185,3 +185,23 @@ func TestChangeColumn_CaseOnlyRenameNoFalseWarning(t *testing.T) {
 		t.Errorf("case-only CHANGE: risk=%s warnings=%v", r.Risk, r.Warnings)
 	}
 }
+
+// MySQL bug: INSTANT rename of an FK-referenced column + ADD COLUMN fails with a bogus 1146
+// and leaves the change applied (measured on 8.0.28, 8.0.46, 8.4.13, also with CHANGE).
+func TestRenameColumn_InstantFKBugWarning(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want bool
+	}{
+		{"ALTER TABLE tr RENAME COLUMN id TO id2, ADD COLUMN n INT, ALGORITHM=INSTANT", true},
+		{"ALTER TABLE tr CHANGE COLUMN id id2 INT, ADD COLUMN n INT, ALGORITHM=INSTANT", true},
+		{"ALTER TABLE tr RENAME COLUMN id TO id2, ADD COLUMN n INT", false},
+		{"ALTER TABLE tr RENAME COLUMN id TO id2, ALTER COLUMN a SET DEFAULT 1, ALGORITHM=INSTANT", false},
+		{"ALTER TABLE tr RENAME COLUMN c TO c2, ADD COLUMN n INT, ALGORITHM=INSTANT", false},
+	} {
+		r := Analyze(renameInput(t, tc.sql, v8_0_35))
+		if got := hasWarning(r, "ERROR 1146"); got != tc.want {
+			t.Errorf("%s: bug warning = %v, want %v (warnings %v)", tc.sql, got, tc.want, r.Warnings)
+		}
+	}
+}

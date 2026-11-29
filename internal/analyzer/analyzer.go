@@ -689,6 +689,9 @@ func analyzeDDL(input Input, result *Result) {
 
 	// Warn when an explicit ALGORITHM=/LOCK= request conflicts with what the operation supports.
 	checkRequestedAlgorithmLock(input.Parsed, result)
+	if w := instantFKRenameBugWarning(input.Parsed, input.Meta); w != "" {
+		result.Warnings = append(result.Warnings, w)
+	}
 
 	// Generate rollback SQL — not for a statement MySQL rejects: there is nothing to undo.
 	if result.Method != ExecRewrite {
@@ -1262,6 +1265,32 @@ func refineRenameColumn(c DDLClassification, oldName string, meta *mysql.TableMe
 		c = DDLClassification{Algorithm: AlgoInstant, Lock: LockNone, Notes: "INSTANT, metadata-only."}
 	}
 	return inboundFKBlocksInstantRename(c, oldName, meta)
+}
+
+// instantFKRenameBugWarning flags a MySQL bug (8.0.28, 8.0.46 and 8.4.13): with
+// ALGORITHM=INSTANT, renaming (RENAME COLUMN or CHANGE COLUMN) a column that another table's
+// FOREIGN KEY references together with an ADD COLUMN fails with a bogus ERROR 1146 "Table
+// ... doesn't exist" but leaves the rename and the new column applied. A plain rejection
+// (ERROR 1846) would change nothing, so the usual "MySQL will reject" warning is misleading.
+func instantFKRenameBugWarning(p *parser.ParsedSQL, meta *mysql.TableMetadata) string {
+	if !strings.EqualFold(p.RequestedAlgorithm, "instant") || meta == nil || len(p.SubOperations) < 2 {
+		return ""
+	}
+	hasAdd, renamed := false, ""
+	for _, s := range p.SubOperations {
+		switch {
+		case s.Op == parser.AddColumn:
+			hasAdd = true
+		case s.Op == parser.RenameColumn || (s.Op == parser.ChangeColumn && !strings.EqualFold(s.OldColumnName, s.ColumnName)):
+			if inboundFKBlocksInstantRename(DDLClassification{Algorithm: AlgoInstant}, s.OldColumnName, meta).Algorithm != AlgoInstant {
+				renamed = s.OldColumnName
+			}
+		}
+	}
+	if !hasAdd || renamed == "" {
+		return ""
+	}
+	return fmt.Sprintf("MySQL bug: with ALGORITHM=INSTANT this statement fails with a misleading ERROR 1146 (\"table doesn't exist\") but still renames '%s' and adds the column. Remove ALGORITHM=INSTANT; if it already ran, check SHOW CREATE TABLE before retrying.", renamed)
 }
 
 // quoteIdent backtick-quotes a MySQL identifier, doubling embedded backticks, so a name
