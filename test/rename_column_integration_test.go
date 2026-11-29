@@ -28,6 +28,8 @@ func TestIntegration_RenameColumn_MatchesServer(t *testing.T) {
 		"RENAME COLUMN age TO age2, MODIFY COLUMN name VARCHAR(200) NOT NULL",
 		// Referenced by the child table's FOREIGN KEY: not INSTANT.
 		"RENAME COLUMN id TO id2",
+		"RENAME COLUMN id TO id2, ADD COLUMN n INT",
+		"CHANGE COLUMN id id2 INT NOT NULL AUTO_INCREMENT",
 	}
 	order := []analyzer.Algorithm{analyzer.AlgoInstant, analyzer.AlgoInplace, analyzer.AlgoCopy}
 
@@ -67,7 +69,15 @@ func TestIntegration_RenameColumn_MatchesServer(t *testing.T) {
 					}
 					_, err := db.Exec(stmt + ", ALGORITHM=" + string(algo))
 					var me *mysqldrv.MySQLError
-					if !errors.As(err, &me) || (me.Number != 1845 && me.Number != 1846) {
+					switch {
+					case errors.As(err, &me) && (me.Number == 1845 || me.Number == 1846):
+					case errors.As(err, &me) && me.Number == 1146:
+						// MySQL 8.0/8.4 bug: renaming an FK-referenced column together with
+						// ADD COLUMN under ALGORITHM=INSTANT fails with a bogus "table doesn't
+						// exist" but leaves the rename applied. It is still a rejection; restore
+						// the table before running dbsafe's verdict.
+						reset()
+					default:
 						t.Errorf("ALGORITHM=%s: got err=%v, want 1845/1846 (dbsafe says %s is the cheapest)", algo, err, c.Algorithm)
 						reset()
 					}

@@ -246,6 +246,9 @@ func analyzeDDL(input Input, result *Result) {
 			}
 		}
 	}
+	if input.Parsed.DDLOp == parser.ChangeColumn && !strings.EqualFold(input.Parsed.OldColumnName, input.Parsed.NewColumnName) {
+		result.Classification = inboundFKBlocksInstantRename(result.Classification, input.Parsed.OldColumnName, input.Meta)
+	}
 
 	// For MODIFY COLUMN: apply sub-type classification overrides in priority order.
 	// These overrides refine the COPY baseline from the matrix using live schema metadata.
@@ -1184,6 +1187,9 @@ func classifySubOp(subOp parser.SubOperation, meta *mysql.TableMetadata, fkCheck
 				))
 			}
 		}
+		if !strings.EqualFold(subOp.OldColumnName, subOp.ColumnName) {
+			cls = inboundFKBlocksInstantRename(cls, subOp.OldColumnName, meta)
+		}
 
 	case parser.ModifyColumn:
 		if subOp.NewColumnType != "" && meta != nil {
@@ -1255,13 +1261,29 @@ func refineRenameColumn(c DDLClassification, oldName string, meta *mysql.TableMe
 	if v.Major == 8 && v.Minor == 0 && v.EffectivePatch() == 28 {
 		c = DDLClassification{Algorithm: AlgoInstant, Lock: LockNone, Notes: "INSTANT, metadata-only."}
 	}
-	if c.Algorithm == AlgoInstant && meta != nil {
-		for _, fk := range meta.InboundForeignKeys {
-			for _, col := range fk.ReferencedCols {
-				if strings.EqualFold(col, oldName) {
-					return DDLClassification{Algorithm: AlgoInplace, Lock: LockNone,
-						Notes: fmt.Sprintf("Column is referenced by FOREIGN KEY %s on %s: INSTANT is not supported; INPLACE, metadata-only.", fk.Name, fk.ChildTable)}
-				}
+	return inboundFKBlocksInstantRename(c, oldName, meta)
+}
+
+// quoteIdent backtick-quotes a MySQL identifier, doubling embedded backticks, so a name
+// taken from the user's statement cannot break out of the generated SQL.
+func quoteIdent(name string) string {
+	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
+}
+
+// inboundFKBlocksInstantRename lowers an INSTANT rename (RENAME COLUMN, or CHANGE COLUMN with
+// a new name) of a column that another table's FOREIGN KEY references to INPLACE without a
+// rebuild: MySQL rejects INSTANT with ERROR 1846 "Columns participating in a foreign key are
+// renamed". Verified on 8.0.28, 8.0.46 and 8.4.13. Inbound keys from tables the user cannot
+// see are not in the metadata, so they cannot be detected.
+func inboundFKBlocksInstantRename(c DDLClassification, oldName string, meta *mysql.TableMetadata) DDLClassification {
+	if c.Algorithm != AlgoInstant || meta == nil {
+		return c
+	}
+	for _, fk := range meta.InboundForeignKeys {
+		for _, col := range fk.ReferencedCols {
+			if strings.EqualFold(col, oldName) {
+				return DDLClassification{Algorithm: AlgoInplace, Lock: LockNone,
+					Notes: fmt.Sprintf("Column is referenced by FOREIGN KEY %s on %s: INSTANT is not supported; INPLACE, metadata-only.", fk.Name, fk.ChildTable)}
 			}
 		}
 	}
@@ -1843,7 +1865,7 @@ func validateColumnOperation(input Input, result *Result) {
 		}
 
 		// Only warn about new name if it's different from old name and already exists
-		if p.OldColumnName != p.NewColumnName && newExists {
+		if !strings.EqualFold(p.OldColumnName, p.NewColumnName) && newExists {
 			result.Warnings = append(result.Warnings,
 				fmt.Sprintf("Target column name '%s' already exists! This CHANGE COLUMN operation will fail.", p.NewColumnName))
 			result.Risk = RiskDangerous
@@ -2060,7 +2082,7 @@ func generateDDLRollback(input Input, result *Result) {
 
 	case parser.RenameColumn:
 		if p.OldColumnName != "" && p.NewColumnName != "" {
-			result.RollbackSQL = fmt.Sprintf("ALTER TABLE %s RENAME COLUMN `%s` TO `%s`;", tbl, p.NewColumnName, p.OldColumnName)
+			result.RollbackSQL = fmt.Sprintf("ALTER TABLE %s RENAME COLUMN %s TO %s;", tbl, quoteIdent(p.NewColumnName), quoteIdent(p.OldColumnName))
 			result.RollbackNotes = "RENAME COLUMN is a metadata-only operation."
 		} else {
 			result.RollbackNotes = "Reverse the RENAME COLUMN with the original and new names swapped."
@@ -2068,7 +2090,7 @@ func generateDDLRollback(input Input, result *Result) {
 
 	case parser.RenameIndex:
 		if p.IndexName != "" && p.NewIndexName != "" {
-			result.RollbackSQL = fmt.Sprintf("ALTER TABLE %s RENAME INDEX `%s` TO `%s`;", tbl, p.NewIndexName, p.IndexName)
+			result.RollbackSQL = fmt.Sprintf("ALTER TABLE %s RENAME INDEX %s TO %s;", tbl, quoteIdent(p.NewIndexName), quoteIdent(p.IndexName))
 			result.RollbackNotes = "RENAME INDEX is a metadata-only operation. Instant."
 		} else {
 			result.RollbackNotes = "Reverse the RENAME INDEX with the original and new names swapped."

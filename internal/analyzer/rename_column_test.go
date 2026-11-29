@@ -94,6 +94,14 @@ func TestRenameColumn_Classification(t *testing.T) {
 		{"ALTER TABLE tr RENAME COLUMN c TO c2, ADD INDEX k2 (a)", v8_0_35, inplace, RiskSafe},
 		{"ALTER TABLE tr ADD COLUMN n INT, RENAME COLUMN c TO c2", v8_0_35, instant, RiskSafe},
 		{"ALTER TABLE tr RENAME COLUMN c TO c2, MODIFY COLUMN a BIGINT", v8_0_35, want{AlgoCopy, true}, ""},
+		// Compound with the FK-referenced column: INPLACE, and the ADD COLUMN then rebuilds (#63).
+		{"ALTER TABLE tr RENAME COLUMN id TO id2, ADD COLUMN n INT", v8_0_35, want{AlgoInplace, true}, RiskSafe},
+		{"ALTER TABLE tr RENAME COLUMN c TO c2, ADD COLUMN n INT", v8_0_28, instant, RiskSafe},
+		{"ALTER TABLE tr RENAME COLUMN id TO id2, ADD COLUMN n INT", v8_0_28, want{AlgoInplace, true}, RiskSafe},
+		// CHANGE COLUMN used as a rename follows the same FOREIGN KEY rule (measured: 1846).
+		{"ALTER TABLE tr CHANGE COLUMN id id2 INT", v8_0_35, inplace, ""},
+		{"ALTER TABLE tr CHANGE COLUMN id id2 INT, ADD INDEX k2 (a)", v8_0_35, inplace, ""},
+		{"ALTER TABLE tr CHANGE COLUMN id ID INT", v8_0_35, instant, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.v.String()+"/"+tt.sql, func(t *testing.T) {
@@ -144,7 +152,36 @@ func TestRenameColumn_Rollback(t *testing.T) {
 	if r.RollbackSQL != want {
 		t.Errorf("RollbackSQL = %q, want %q", r.RollbackSQL, want)
 	}
-	if !strings.Contains(r.OptimizedDDL, "RENAME COLUMN") && r.OptimizedDDL != "" {
-		t.Errorf("OptimizedDDL lost the rename: %q", r.OptimizedDDL)
+	if !strings.Contains(r.OptimizedDDL, "RENAME COLUMN") || !strings.Contains(r.OptimizedDDL, "ALGORITHM=INSTANT") {
+		t.Errorf("OptimizedDDL = %q, want the rename with ALGORITHM=INSTANT", r.OptimizedDDL)
+	}
+	// Names are re-quoted with embedded backticks doubled.
+	r = Analyze(renameInput(t, "ALTER TABLE tr RENAME COLUMN c TO `we``ird`", v8_0_35))
+	if want := "ALTER TABLE `testdb`.`tr` RENAME COLUMN `we``ird` TO `c`;"; r.RollbackSQL != want {
+		t.Errorf("RollbackSQL = %q, want %q", r.RollbackSQL, want)
+	}
+	// The FK-referenced column: the suggested DDL must not say INSTANT (MySQL rejects it).
+	r = Analyze(renameInput(t, "ALTER TABLE tr RENAME COLUMN id TO id2", v8_0_35))
+	if strings.Contains(r.OptimizedDDL, "INSTANT") {
+		t.Errorf("OptimizedDDL = %q, must not suggest INSTANT", r.OptimizedDDL)
+	}
+}
+
+func TestRenameColumn_IdempotentSP(t *testing.T) {
+	p, err := parser.Parse("ALTER TABLE tr RENAME COLUMN c TO c2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp, warn := GenerateIdempotentSP(p, "testdb", "tr")
+	if warn != "" || !strings.Contains(sp, "COLUMN_NAME = 'c'") {
+		t.Errorf("sp=%q warn=%q, want a check on the old column c", sp, warn)
+	}
+}
+
+// A CHANGE COLUMN that only changes the letter case of the name is not "already exists".
+func TestChangeColumn_CaseOnlyRenameNoFalseWarning(t *testing.T) {
+	r := Analyze(renameInput(t, "ALTER TABLE tr CHANGE COLUMN c C INT", v8_0_35))
+	if hasWarning(r, "already exists") || r.Risk == RiskDangerous {
+		t.Errorf("case-only CHANGE: risk=%s warnings=%v", r.Risk, r.Warnings)
 	}
 }

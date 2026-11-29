@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and 
 ## [Unreleased]
 
 ### Fixed
-- `ALTER TABLE ... RENAME COLUMN a TO b` was not recognized: alone it was reported as unparseable and DANGEROUS, and inside a compound `ALTER` it forced the worst case (COPY, writes blocked). It is now classified like MySQL runs it: INSTANT from 8.0.28 (INPLACE, metadata-only before), INPLACE without a rebuild when another table's FOREIGN KEY references the column, with existence checks and a `RENAME COLUMN b TO a` rollback. Column-existence warnings no longer depend on letter case. Verified on MySQL 8.0.28, 8.0.46 and 8.4.13 (#71)
+- `ALTER TABLE ... RENAME COLUMN a TO b` was not recognized: alone it was reported as unparseable and DANGEROUS, and inside a compound `ALTER` it forced the worst case (COPY, writes blocked). It is now classified like MySQL runs it: INSTANT from 8.0.28 (INPLACE, metadata-only before), INPLACE without a rebuild when another table's FOREIGN KEY references the column, with existence checks and a `RENAME COLUMN b TO a` rollback. `CHANGE COLUMN` used as a rename of such a column is no longer reported INSTANT either. Column-existence warnings no longer depend on letter case, and identifiers in rename rollbacks are escaped. Verified on MySQL 8.0.28, 8.0.46 and 8.4.13 (#71)
 
 ## [0.6.7] - 2026-11-29
 
