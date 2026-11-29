@@ -230,3 +230,34 @@ func TestVirtualColumn_ReviewFollowUps(t *testing.T) {
 		t.Errorf("Warnings = %v, want readable operation names", r.Warnings)
 	}
 }
+
+// PR review, measured on 8.0.28, 8.0.46, 8.4.13: an index on a VIRTUAL column added by the
+// same statement is built INPLACE but with writes blocked (LOCK=NONE rejected, 1846); with a
+// VIRTUAL column drop in the same statement it is COPY.
+func TestVirtualColumn_IndexOnNewVirtualColumn(t *testing.T) {
+	for _, v := range []mysql.ServerVersion{v8_0_28, v8_0_35, v8_4_0} {
+		r := Analyze(virtualInput(t, "ALTER TABLE tv ADD COLUMN v2 INT AS (age*2) VIRTUAL, ADD INDEX iv (v2)", v, false))
+		if c := r.Classification; c.Algorithm != AlgoInplace || c.Lock != LockShared || c.RebuildsTable {
+			t.Errorf("%s: %s/%s/rebuild=%v, want INPLACE/SHARED/no rebuild", v.String(), c.Algorithm, c.Lock, c.RebuildsTable)
+		}
+		if !hasWarning(r, "writes are blocked") {
+			t.Errorf("%s: Warnings = %v, want the lock explanation", v.String(), r.Warnings)
+		}
+		r = Analyze(virtualInput(t, "ALTER TABLE tv ADD COLUMN v2 INT AS (age*2) VIRTUAL, ADD INDEX iv (v2), LOCK=NONE", v, false))
+		if !hasWarning(r, "LOCK=NONE is not supported") {
+			t.Errorf("%s: LOCK=NONE must be flagged as rejected: %v", v.String(), r.Warnings)
+		}
+		checkVirtual(t, "ALTER TABLE tv DROP COLUMN g, ADD COLUMN v2 INT AS (age*2) VIRTUAL, ADD INDEX iv (v2)", v, true, vCopy)
+		// An index on an existing VIRTUAL column is online (measured).
+		r = Analyze(virtualInput(t, "ALTER TABLE tv ADD INDEX ig (g)", v, true))
+		if r.Classification.Lock != LockNone {
+			t.Errorf("%s: index on existing virtual column: lock %s, want NONE", v.String(), r.Classification.Lock)
+		}
+	}
+	// A single virtual ADD on a partitioned table stays INSTANT (measured).
+	in := virtualInput(t, "ALTER TABLE tv ADD COLUMN v2 INT AS (age*2) VIRTUAL", v8_0_35, false)
+	in.Meta.CreateTable += "\n/*!50100 PARTITION BY HASH (`id`) PARTITIONS 2 */"
+	if c := Analyze(in).Classification; c.Algorithm != AlgoInstant {
+		t.Errorf("partitioned single virtual add: %s, want INSTANT", c.Algorithm)
+	}
+}

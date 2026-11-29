@@ -538,9 +538,12 @@ func analyzeDDL(input Input, result *Result) {
 		result.Warnings = append(result.Warnings, warn)
 		for i := range result.SubOpResults {
 			c := &result.SubOpResults[i].Classification
-			if c.Algorithm != AlgoCopy {
+			switch {
+			case cls.Algorithm == AlgoCopy && c.Algorithm != AlgoCopy:
 				c.Algorithm, c.Lock, c.RebuildsTable = AlgoCopy, cls.Lock, true
 				c.Notes = "Part of a statement that a VIRTUAL column change forces to COPY: the whole table is copied."
+			case cls.Algorithm != AlgoCopy && lockCost(string(cls.Lock)) > lockCost(string(c.Lock)):
+				c.Lock = cls.Lock
 			}
 		}
 	}
@@ -570,7 +573,10 @@ func analyzeDDL(input Input, result *Result) {
 		// ALGORITHM=INPLACE skips INSTANT; where a VIRTUAL column rule applies, INPLACE is
 		// rejected (ERROR 1846, issue #73): nothing runs, so keep the natural verdict.
 		if runs.Algorithm == AlgoInplace && natural.Algorithm == AlgoInstant {
-			if _, w := applyVirtualColumnRules(runs, input.Parsed.SubOperations, input.Meta, v); w != "" {
+			if vc, w := applyVirtualColumnRules(runs, input.Parsed.SubOperations, input.Meta, v); w != "" && vc.Algorithm != AlgoCopy {
+				runs.Lock = vc.Lock // the same INPLACE, with the lock the VIRTUAL index needs
+				result.Warnings = append(result.Warnings, w)
+			} else if w != "" {
 				requestRejected = true
 				runs = natural
 				result.Warnings = append(result.Warnings,
@@ -1668,7 +1674,14 @@ func applyVirtualColumnRules(c DDLClassification, subOps []parser.SubOperation, 
 	// (unique, FULLTEXT/SPATIAL, functional index, CHECK, unknown index, partitioned table,
 	// a positional virtual ADD next to another action) is treated as COPY.
 	partitioned := meta != nil && strings.Contains(strings.ToUpper(meta.CreateTable), "PARTITION BY")
-	hasVirtualOp, other := false, ""
+	hasVirtualOp, hasVirtualDrop, other := false, false, ""
+	newVirtual := map[string]bool{}
+	for _, s := range subOps {
+		if s.Op == parser.AddColumn && s.HasVirtualColumn && s.ColumnName != "" {
+			newVirtual[strings.ToLower(s.ColumnName)] = true
+		}
+	}
+	indexOnNewVirtual := false
 	setOther := func(what string) {
 		if other == "" {
 			other = what
@@ -1678,6 +1691,9 @@ func applyVirtualColumnRules(c DDLClassification, subOps []parser.SubOperation, 
 		switch {
 		case isVirtualOp(s):
 			hasVirtualOp = true
+			if s.Op == parser.DropColumn {
+				hasVirtualDrop = true
+			}
 			if s.Op == parser.AddColumn && !s.OnlyGeneratedColumns {
 				setOther("an ADD COLUMN of a regular column")
 			}
@@ -1685,6 +1701,11 @@ func applyVirtualColumnRules(c DDLClassification, subOps []parser.SubOperation, 
 				setOther("another change (the VIRTUAL column is added with FIRST/AFTER)")
 			}
 		case !partitioned && s.Op == parser.AddIndex && !s.IsUniqueIndex && len(s.IndexColumns) > 0:
+			for _, col := range s.IndexColumns {
+				if newVirtual[strings.ToLower(col)] {
+					indexOnNewVirtual = true
+				}
+			}
 		case !partitioned && s.Op == parser.DropIndex && plainIndex(meta, s.IndexName):
 		default:
 			setOther(strings.ReplaceAll(string(s.Op), "_", " "))
@@ -1692,6 +1713,9 @@ func applyVirtualColumnRules(c DDLClassification, subOps []parser.SubOperation, 
 	}
 	if hasVirtualOp && partitioned && len(subOps) > 1 {
 		setOther("another change on a partitioned table")
+	}
+	if indexOnNewVirtual && hasVirtualDrop {
+		setOther("an index on a new VIRTUAL column and a VIRTUAL column drop")
 	}
 	if hasVirtualOp && other != "" {
 		copyCls.Notes = "ADD/DROP of a VIRTUAL column combined with another change: COPY (INPLACE is rejected)."
@@ -1708,6 +1732,14 @@ func applyVirtualColumnRules(c DDLClassification, subOps []parser.SubOperation, 
 			}
 		}
 	}
+	// An index on a VIRTUAL column added by the same statement is built INPLACE but not online
+	// (LOCK=NONE rejected with ERROR 1846, measured on 8.0.28, 8.0.46, 8.4.13).
+	if indexOnNewVirtual && c.Algorithm == AlgoInplace && lockCost(string(c.Lock)) < lockCost(string(LockShared)) {
+		c.Lock = LockShared
+		c.Notes = "Index on a VIRTUAL column added in the same statement: INPLACE with LOCK=SHARED."
+		return c, "An index on a VIRTUAL column added in the same statement cannot be built online: writes are blocked during the ALTER (LOCK=NONE is rejected with ERROR 1846). Add the column first, then the index, to keep writes online."
+	}
+
 	return c, ""
 }
 

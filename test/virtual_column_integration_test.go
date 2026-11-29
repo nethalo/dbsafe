@@ -41,6 +41,9 @@ func TestIntegration_VirtualColumn_MatchesServer(t *testing.T) {
 		{"ADD COLUMN v2 INT AS (age * 2) VIRTUAL, DROP COLUMN status", false},
 		{"DROP COLUMN v, MODIFY COLUMN age INT NOT NULL", true},
 		{"DROP COLUMN v, ADD INDEX ix_name (name)", true},
+		// An index on a new VIRTUAL column: INPLACE with LOCK=SHARED; with a VIRTUAL drop: COPY.
+		{"ADD COLUMN v2 INT AS (age * 2) VIRTUAL, ADD INDEX iv (v2)", false},
+		{"DROP COLUMN v, ADD COLUMN v2 INT AS (age * 2) VIRTUAL, ADD INDEX iv (v2)", true},
 	}
 	order := []analyzer.Algorithm{analyzer.AlgoInstant, analyzer.AlgoInplace, analyzer.AlgoCopy}
 
@@ -77,6 +80,15 @@ func TestIntegration_VirtualColumn_MatchesServer(t *testing.T) {
 					}
 				}
 
+				// A LOCK cheaper than dbsafe's must be rejected too.
+				if c.Algorithm == analyzer.AlgoInplace && c.Lock == analyzer.LockShared {
+					_, err := db.Exec(stmt + ", ALGORITHM=INPLACE, LOCK=NONE")
+					var me *mysqldrv.MySQLError
+					if !errors.As(err, &me) || me.Number != 1846 {
+						t.Errorf("LOCK=NONE: got err=%v, want 1846 (dbsafe says LOCK=SHARED)", err)
+						reset()
+					}
+				}
 				verdict := ", ALGORITHM=" + string(c.Algorithm)
 				if c.Algorithm == analyzer.AlgoInplace {
 					verdict += ", LOCK=" + string(c.Lock)
