@@ -193,7 +193,7 @@ func TestIntegration_SuggestedDDL_WithComments(t *testing.T) {
 		"ADD COLUMN c2 INT, LOCK=NONE/* online */",
 		"ADD COLUMN c2 INT, /* online */ LOCK=NONE",
 		"ADD COLUMN c2 INT, LOCK=NONE -- why",
-		"ADD COLUMN c2 INT /*!80013 , LOCK=NONE */",
+		"ADD COLUMN c2 INT /*!80013 COMMENT 'v' */",
 	}
 	forEachServer(t, func(t *testing.T, db *sql.DB, version mysql.ServerVersion) {
 		const table = "comments_ddl_test"

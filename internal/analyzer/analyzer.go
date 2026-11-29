@@ -741,13 +741,16 @@ func removeUnquotedMatches(sql string, re *regexp.Regexp) string {
 const (
 	maskComment     = 0x00 // quoted text and block comments
 	maskLineComment = 0x01 // "-- " and "#" comments, which run to the end of the line
+	maskVersioned   = 0x02 // /*!NNNNN ... */ comments; not a separator, so never cut in half
 )
 
 // maskQuotedAndComments returns a byte copy of sql in which the contents of '...', "..."
 // and `...` (with MySQL's doubled-quote and backslash escapes) and /* ... */ comments are
 // replaced by maskComment, and "-- " / "#" line comments by maskLineComment, so the
-// ALGORITHM/LOCK regexes never match user text. Versioned comments /*!NNNNN ... */ are
-// executed by MySQL: only their delimiters are masked and the inside is scanned as code.
+// ALGORITHM/LOCK regexes never match user text. Versioned comments /*!NNNNN ... */ (which
+// MySQL executes) are masked whole with maskVersioned, which the regexes do not treat as a
+// separator, so they are never cut in half; buildOptimizedDDL refuses to suggest a DDL
+// when one of them carries a hint (see hintInVersionedComment).
 // An unterminated quote or comment masks the rest of the statement.
 func maskQuotedAndComments(sql string) []byte {
 	m := []byte(sql)
@@ -757,7 +760,6 @@ func maskQuotedAndComments(sql string) []byte {
 			m[k] = b
 		}
 	}
-	inVersioned := false
 	for i := 0; i < n; {
 		c := sql[i]
 		switch {
@@ -779,18 +781,14 @@ func maskQuotedAndComments(sql string) []byte {
 			}
 			maskTo(i+1, j, maskComment) // keep the delimiters, mask the contents
 			i = j + 1
-		case inVersioned && c == '*' && i+1 < n && sql[i+1] == '/':
-			maskTo(i, i+2, maskComment)
-			inVersioned = false
-			i += 2
 		case c == '/' && i+2 < n && sql[i+1] == '*' && sql[i+2] == '!':
-			j := i + 3
-			for j < n && sql[j] >= '0' && sql[j] <= '9' {
-				j++
+			end := strings.Index(sql[i+3:], "*/")
+			if end < 0 {
+				maskTo(i, n, maskVersioned)
+				return m
 			}
-			maskTo(i, j, maskComment)
-			inVersioned = true
-			i = j
+			maskTo(i, i+3+end+2, maskVersioned)
+			i += 3 + end + 2
 		case c == '/' && i+1 < n && sql[i+1] == '*':
 			end := strings.Index(sql[i+2:], "*/")
 			if end < 0 {
@@ -821,23 +819,65 @@ func endsInLineComment(sql string) bool {
 	return len(m) > 0 && m[len(m)-1] == maskLineComment
 }
 
-// trimStatementEnd removes trailing whitespace and statement-terminating semicolons,
-// leaving a ';' that is part of a comment or string literal in place.
+// trimStatementEnd removes the statement terminator(s): a trailing ';' together with any
+// whitespace or comments after it ("ALTER ...; -- done" -> "ALTER ..."). A ';' that is
+// part of a string literal or comment is left in place.
 func trimStatementEnd(sql string) string {
 	for {
 		sql = strings.TrimRight(sql, " \t\r\n")
 		m := maskQuotedAndComments(sql)
-		if len(m) == 0 || m[len(m)-1] != ';' {
+		cut := -1
+		for k := len(m) - 1; k >= 0; k-- {
+			b := m[k]
+			if b == ';' {
+				cut = k
+				break
+			}
+			// Only whitespace and comment bytes may follow the terminator; quoted text is
+			// always closed by an unmasked delimiter, so it stops the scan.
+			if b != ' ' && b != '\t' && b != '\r' && b != '\n' && b != maskComment && b != maskLineComment && b != maskVersioned {
+				break
+			}
+		}
+		if cut < 0 {
 			return sql
 		}
-		sql = sql[:len(sql)-1]
+		sql = sql[:cut]
 	}
+}
+
+// reHintInText finds an ALGORITHM/LOCK option inside the text of a versioned comment.
+var reHintInText = regexp.MustCompile(`(?i)\b(?:ALGORITHM|LOCK)\s*=?\s*(?:INSTANT|INPLACE|COPY|DEFAULT|NONE|SHARED|EXCLUSIVE)\b`)
+
+// hintInVersionedComment reports whether a /*!NNNNN ... */ comment (executed by MySQL)
+// contains an ALGORITHM/LOCK option. Such an option cannot be removed without rewriting
+// the comment, so no suggested DDL is built for the statement.
+func hintInVersionedComment(sql string) bool {
+	m := maskQuotedAndComments(sql)
+	for i := 0; i < len(m); {
+		if m[i] != maskVersioned {
+			i++
+			continue
+		}
+		j := i
+		for j < len(m) && m[j] == maskVersioned {
+			j++
+		}
+		if reHintInText.MatchString(sql[i:j]) {
+			return true
+		}
+		i = j
+	}
+	return false
 }
 
 // buildOptimizedDDL appends an ALGORITHM hint (plus LOCK for INPLACE) to an ALTER TABLE statement so the user
 // can copy-paste it directly. Returns empty string for COPY or DEPENDS (no improvement possible).
 func buildOptimizedDDL(rawSQL string, c DDLClassification) string {
 	if c.Algorithm != AlgoInstant && c.Algorithm != AlgoInplace {
+		return ""
+	}
+	if hintInVersionedComment(rawSQL) {
 		return ""
 	}
 	sql := trimStatementEnd(strings.TrimSpace(rawSQL))
