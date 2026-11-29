@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+- The suggested DDL and the gh-ost / pt-osc `--alter` spec could silently change the user's own text: removing `ALGORITHM=`/`LOCK=` options also matched inside string literals, so `COMMENT 'x, lock none'` became `COMMENT 'x'`. Quotes, quoted identifiers and comments are now left untouched (#68)
+
 ## [0.6.6] - 2026-11-29
 
 ### Fixed

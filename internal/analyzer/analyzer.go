@@ -659,13 +659,21 @@ func analyzeDDL(input Input, result *Result) {
 	}
 
 	// Generate executable command for the primary method, and alternative when both are viable.
-	switch result.Method {
-	case ExecGhost:
+	// An ALGORITHM/LOCK option inside a versioned comment (/*!NNNNN ... */) cannot be removed
+	// from the --alter spec without rewriting the comment, so no command is generated.
+	versionedHint := hintInVersionedComment(input.Parsed.RawSQL)
+	if versionedHint && (result.Method == ExecGhost || result.Method == ExecPtOSC) {
+		result.Warnings = append(result.Warnings,
+			"An ALGORITHM/LOCK option is inside a versioned comment (/*!...*/); remove it from the statement to get the gh-ost / pt-online-schema-change command.")
+	}
+	switch {
+	case versionedHint:
+	case result.Method == ExecGhost:
 		result.ExecutionCommand = generateGhostCommand(input)
 		if result.AlternativeMethod == ExecPtOSC {
 			result.AlternativeExecutionCommand = generatePtOSCCommand(input, false)
 		}
-	case ExecPtOSC:
+	case result.Method == ExecPtOSC:
 		result.ExecutionCommand = generatePtOSCCommand(input, input.Topo.Type == topology.Galera)
 	}
 
@@ -701,17 +709,174 @@ func analyzeDDL(input Input, result *Result) {
 // Values are anchored to the valid keyword sets so a column named "lock" is never matched.
 var (
 	// Clause preceded by a comma: "..., ALGORITHM=INPLACE" (mid or end of option list).
-	reTrailingAlgoLock = regexp.MustCompile(`(?i),\s*(?:ALGORITHM\s*=?\s*(?:INSTANT|INPLACE|COPY|DEFAULT)|LOCK\s*=?\s*(?:NONE|SHARED|EXCLUSIVE|DEFAULT))\b`)
+	// The separators also accept the mask bytes (maskComment, maskLineComment), so a
+	// comment between the comma and the clause does not hide it.
+	reTrailingAlgoLock = regexp.MustCompile(`(?i),[\s\x00\x01]*(?:ALGORITHM\s*=?\s*(?:INSTANT|INPLACE|COPY|DEFAULT)|LOCK\s*=?\s*(?:NONE|SHARED|EXCLUSIVE|DEFAULT))\b`)
 	// Clause followed by a comma: "ALTER TABLE t ALGORITHM=INPLACE, ADD ..." (first in option list).
-	reLeadingAlgoLock = regexp.MustCompile(`(?i)\b(?:ALGORITHM\s*=?\s*(?:INSTANT|INPLACE|COPY|DEFAULT)|LOCK\s*=?\s*(?:NONE|SHARED|EXCLUSIVE|DEFAULT))\s*,\s*`)
+	reLeadingAlgoLock = regexp.MustCompile(`(?i)\b(?:ALGORITHM\s*=?\s*(?:INSTANT|INPLACE|COPY|DEFAULT)|LOCK\s*=?\s*(?:NONE|SHARED|EXCLUSIVE|DEFAULT))[\s\x00\x01]*,[\s\x00\x01]*`)
 )
 
 // stripAlgorithmLockClauses removes explicit ALGORITHM=/LOCK= clauses from an ALTER TABLE
-// statement so canonical hints can be re-appended without duplication.
+// statement so canonical hints can be re-appended without duplication. Text inside string
+// literals, quoted identifiers and comments is never touched (issue #68: COMMENT
+// 'x, lock none' used to lose ", lock none").
 func stripAlgorithmLockClauses(sql string) string {
-	sql = reTrailingAlgoLock.ReplaceAllString(sql, "")
-	sql = reLeadingAlgoLock.ReplaceAllString(sql, "")
+	sql = removeUnquotedMatches(sql, reTrailingAlgoLock)
+	sql = removeUnquotedMatches(sql, reLeadingAlgoLock)
 	return strings.TrimSpace(sql)
+}
+
+// removeUnquotedMatches deletes every match of re that lies outside quotes and comments.
+// Matching runs on a masked copy of sql (same length, quoted/comment bytes replaced), and
+// the matched byte ranges are then cut from the original, so offsets stay aligned.
+func removeUnquotedMatches(sql string, re *regexp.Regexp) string {
+	locs := re.FindAllIndex(maskQuotedAndComments(sql), -1)
+	if len(locs) == 0 {
+		return sql
+	}
+	var b strings.Builder
+	prev := 0
+	for _, l := range locs {
+		b.WriteString(sql[prev:l[0]])
+		prev = l[1]
+	}
+	b.WriteString(sql[prev:])
+	return b.String()
+}
+
+// Mask bytes. Neither is a word character nor whitespace, so a masked comment glued to a
+// clause ("LOCK=NONE/* x */") does not break the regexes' \b word boundaries.
+const (
+	maskComment     = 0x00 // quoted text and block comments
+	maskLineComment = 0x01 // "-- " and "#" comments, which run to the end of the line
+	maskVersioned   = 0x02 // /*!NNNNN ... */ comments; not a separator, so never cut in half
+)
+
+// maskQuotedAndComments returns a byte copy of sql in which the contents of '...', "..."
+// and `...` (with MySQL's doubled-quote and backslash escapes) and /* ... */ comments are
+// replaced by maskComment, and "-- " / "#" line comments by maskLineComment, so the
+// ALGORITHM/LOCK regexes never match user text. Versioned comments /*!NNNNN ... */ (which
+// MySQL executes) are masked whole with maskVersioned, which the regexes do not treat as a
+// separator, so they are never cut in half; buildOptimizedDDL refuses to suggest a DDL
+// when one of them carries a hint (see hintInVersionedComment).
+// An unterminated quote or comment masks the rest of the statement.
+func maskQuotedAndComments(sql string) []byte {
+	m := []byte(sql)
+	n := len(m)
+	maskTo := func(from, to int, b byte) {
+		for k := from; k < to && k < n; k++ {
+			m[k] = b
+		}
+	}
+	for i := 0; i < n; {
+		c := sql[i]
+		switch {
+		case c == '\'' || c == '"' || c == '`':
+			j := i + 1
+			for j < n {
+				if sql[j] == '\\' && c != '`' {
+					j += 2 // backslash escape (not for identifiers)
+					continue
+				}
+				if sql[j] == c {
+					if j+1 < n && sql[j+1] == c {
+						j += 2 // doubled quote stays inside
+						continue
+					}
+					break
+				}
+				j++
+			}
+			maskTo(i+1, j, maskComment) // keep the delimiters, mask the contents
+			i = j + 1
+		case c == '/' && i+2 < n && sql[i+1] == '*' && sql[i+2] == '!':
+			end := strings.Index(sql[i+3:], "*/")
+			if end < 0 {
+				maskTo(i, n, maskVersioned)
+				return m
+			}
+			maskTo(i, i+3+end+2, maskVersioned)
+			i += 3 + end + 2
+		case c == '/' && i+1 < n && sql[i+1] == '*':
+			end := strings.Index(sql[i+2:], "*/")
+			if end < 0 {
+				maskTo(i, n, maskComment)
+				return m
+			}
+			maskTo(i, i+2+end+2, maskComment)
+			i += 2 + end + 2
+		case c == '#' || (c == '-' && i+2 < n && sql[i+1] == '-' && (sql[i+2] == ' ' || sql[i+2] == '\t')):
+			end := strings.IndexByte(sql[i:], '\n')
+			if end < 0 {
+				maskTo(i, n, maskLineComment)
+				return m
+			}
+			maskTo(i, i+end, maskLineComment)
+			i += end
+		default:
+			i++
+		}
+	}
+	return m
+}
+
+// endsInLineComment reports whether sql (ignoring trailing whitespace) ends inside a
+// "-- " or "#" comment, where anything appended on the same line would be swallowed.
+func endsInLineComment(sql string) bool {
+	m := maskQuotedAndComments(strings.TrimRight(sql, " \t\r\n"))
+	return len(m) > 0 && m[len(m)-1] == maskLineComment
+}
+
+// trimStatementEnd removes the statement terminator(s): a trailing ';' together with any
+// whitespace or comments after it ("ALTER ...; -- done" -> "ALTER ..."). A ';' that is
+// part of a string literal or comment is left in place.
+func trimStatementEnd(sql string) string {
+	for {
+		sql = strings.TrimRight(sql, " \t\r\n")
+		m := maskQuotedAndComments(sql)
+		cut := -1
+		for k := len(m) - 1; k >= 0; k-- {
+			b := m[k]
+			if b == ';' {
+				cut = k
+				break
+			}
+			// Only whitespace and comment bytes may follow the terminator; quoted text is
+			// always closed by an unmasked delimiter, so it stops the scan.
+			if b != ' ' && b != '\t' && b != '\r' && b != '\n' && b != maskComment && b != maskLineComment && b != maskVersioned {
+				break
+			}
+		}
+		if cut < 0 {
+			return sql
+		}
+		sql = sql[:cut]
+	}
+}
+
+// reHintInText finds an ALGORITHM/LOCK option inside the text of a versioned comment.
+var reHintInText = regexp.MustCompile(`(?i)\b(?:ALGORITHM|LOCK)\s*=?\s*(?:INSTANT|INPLACE|COPY|DEFAULT|NONE|SHARED|EXCLUSIVE)\b`)
+
+// hintInVersionedComment reports whether a /*!NNNNN ... */ comment (executed by MySQL)
+// contains an ALGORITHM/LOCK option. Such an option cannot be removed without rewriting
+// the comment, so no suggested DDL is built for the statement.
+func hintInVersionedComment(sql string) bool {
+	m := maskQuotedAndComments(sql)
+	for i := 0; i < len(m); {
+		if m[i] != maskVersioned {
+			i++
+			continue
+		}
+		j := i
+		for j < len(m) && m[j] == maskVersioned {
+			j++
+		}
+		if reHintInText.MatchString(sql[i:j]) {
+			return true
+		}
+		i = j
+	}
+	return false
 }
 
 // buildOptimizedDDL appends an ALGORITHM hint (plus LOCK for INPLACE) to an ALTER TABLE statement so the user
@@ -720,8 +885,15 @@ func buildOptimizedDDL(rawSQL string, c DDLClassification) string {
 	if c.Algorithm != AlgoInstant && c.Algorithm != AlgoInplace {
 		return ""
 	}
-	sql := strings.TrimRight(strings.TrimSpace(rawSQL), ";")
-	sql = stripAlgorithmLockClauses(sql)
+	if hintInVersionedComment(rawSQL) {
+		return ""
+	}
+	sql := trimStatementEnd(strings.TrimSpace(rawSQL))
+	sql = trimStatementEnd(stripAlgorithmLockClauses(sql))
+	// A trailing "-- " / "#" comment would swallow hints appended on the same line.
+	if endsInLineComment(sql) {
+		sql += "\n"
+	}
 	// MySQL only accepts LOCK=DEFAULT with ALGORITHM=INSTANT; an explicit LOCK=NONE fails
 	// with ERROR 1221 (issue #64). INSTANT never locks, so the clause adds nothing.
 	if c.Algorithm == AlgoInstant {

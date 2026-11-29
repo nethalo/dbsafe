@@ -153,3 +153,65 @@ func analyzeOnServer(t *testing.T, db *sql.DB, version mysql.ServerVersion, tabl
 		ChunkSize: 10000,
 	})
 }
+
+// TestIntegration_SuggestedDDL_KeepsLiteralText (issue #68): running dbsafe's suggested
+// DDL must store exactly the comment the user wrote, even when it contains ", lock none"
+// or "algorithm=" text.
+func TestIntegration_SuggestedDDL_KeepsLiteralText(t *testing.T) {
+	const comment = "x, lock none; algorithm=inplace"
+	forEachServer(t, func(t *testing.T, db *sql.DB, version mysql.ServerVersion) {
+		const table = "literal_text_test"
+		cleanupTestTable(db, table)
+		if err := setupTestTable(db, table); err != nil {
+			t.Fatal(err)
+		}
+		defer cleanupTestTable(db, table)
+
+		stmt := fmt.Sprintf("ALTER TABLE %s ADD COLUMN c2 INT COMMENT '%s', LOCK=NONE", table, comment)
+		result := analyzeOnServer(t, db, version, table, stmt)
+		if result.OptimizedDDL == "" {
+			t.Fatalf("no suggested DDL: dbsafe classified it as %s", result.Classification.Algorithm)
+		}
+		if _, err := db.Exec(result.OptimizedDDL); err != nil {
+			t.Fatalf("suggested DDL rejected by MySQL %s: %q: %v", version.String(), result.OptimizedDDL, err)
+		}
+		var got string
+		if err := db.QueryRow(`SELECT COLUMN_COMMENT FROM information_schema.COLUMNS
+			WHERE TABLE_SCHEMA = 'testdb' AND TABLE_NAME = ? AND COLUMN_NAME = 'c2'`, table).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != comment {
+			t.Errorf("stored comment = %q, want %q (suggested DDL: %q)", got, comment, result.OptimizedDDL)
+		}
+	})
+}
+
+// TestIntegration_SuggestedDDL_WithComments (review of #68): suggestions built from
+// statements with comments around the ALGORITHM/LOCK options must still run.
+func TestIntegration_SuggestedDDL_WithComments(t *testing.T) {
+	specs := []string{
+		"ADD COLUMN c2 INT, LOCK=NONE/* online */",
+		"ADD COLUMN c2 INT, /* online */ LOCK=NONE",
+		"ADD COLUMN c2 INT, LOCK=NONE -- why",
+		"ADD COLUMN c2 INT /*!80013 COMMENT 'v' */",
+	}
+	forEachServer(t, func(t *testing.T, db *sql.DB, version mysql.ServerVersion) {
+		const table = "comments_ddl_test"
+		for _, spec := range specs {
+			t.Run(spec, func(t *testing.T) {
+				cleanupTestTable(db, table)
+				if err := setupTestTable(db, table); err != nil {
+					t.Fatal(err)
+				}
+				defer cleanupTestTable(db, table)
+				result := analyzeOnServer(t, db, version, table, fmt.Sprintf("ALTER TABLE %s %s", table, spec))
+				if result.OptimizedDDL == "" {
+					t.Fatalf("no suggested DDL: dbsafe classified it as %s", result.Classification.Algorithm)
+				}
+				if _, err := db.Exec(result.OptimizedDDL); err != nil {
+					t.Errorf("suggested DDL rejected by MySQL %s: %q: %v", version.String(), result.OptimizedDDL, err)
+				}
+			})
+		}
+	})
+}

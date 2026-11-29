@@ -100,6 +100,41 @@ func TestBuildOptimizedDDL_LockClauseByAlgorithm(t *testing.T) {
 	}
 }
 
+// Hints must not be appended inside a trailing line comment, and a ';' that belongs to a
+// literal or comment must survive (review of #68).
+func TestBuildOptimizedDDL_TrailingCommentsAndSemicolons(t *testing.T) {
+	instant := DDLClassification{Algorithm: AlgoInstant, Lock: LockNone}
+	tests := []struct{ name, in, want string }{
+		{"trailing -- comment", "ALTER TABLE t ADD COLUMN c INT, LOCK=NONE -- why",
+			"ALTER TABLE t ADD COLUMN c INT -- why\n, ALGORITHM=INSTANT;"},
+		{"trailing # comment", "ALTER TABLE t ADD COLUMN c INT # why",
+			"ALTER TABLE t ADD COLUMN c INT # why\n, ALGORITHM=INSTANT;"},
+		{"semicolon inside trailing comment kept", "ALTER TABLE t ADD COLUMN c INT -- note;",
+			"ALTER TABLE t ADD COLUMN c INT -- note;\n, ALGORITHM=INSTANT;"},
+		{"semicolon inside literal kept", "ALTER TABLE t ADD COLUMN c INT COMMENT 'a;' ;",
+			"ALTER TABLE t ADD COLUMN c INT COMMENT 'a;', ALGORITHM=INSTANT;"},
+		{"several terminators", "ALTER TABLE t ADD COLUMN c INT;; ",
+			"ALTER TABLE t ADD COLUMN c INT, ALGORITHM=INSTANT;"},
+		{"block comment at the end is fine on the same line", "ALTER TABLE t ADD COLUMN c INT /* x */",
+			"ALTER TABLE t ADD COLUMN c INT /* x */, ALGORITHM=INSTANT;"},
+		{"terminator followed by a line comment", "ALTER TABLE t ADD COLUMN c INT; -- listo",
+			"ALTER TABLE t ADD COLUMN c INT, ALGORITHM=INSTANT;"},
+		{"terminator followed by a block comment", "ALTER TABLE t ADD COLUMN c INT; /* x */ ",
+			"ALTER TABLE t ADD COLUMN c INT, ALGORITHM=INSTANT;"},
+		{"versioned comment without hints is kept", "ALTER TABLE t ADD COLUMN c INT /*!80013 COMMENT 'x' */",
+			"ALTER TABLE t ADD COLUMN c INT /*!80013 COMMENT 'x' */, ALGORITHM=INSTANT;"},
+		{"hint inside a versioned comment: no suggestion", "ALTER TABLE t ADD COLUMN c INT, /*!80013 LOCK=NONE */", ""},
+		{"hint inside a versioned comment before the op: no suggestion", "ALTER TABLE t /*!80013 LOCK=NONE, */ ADD COLUMN c INT", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := buildOptimizedDDL(tt.in, instant); got != tt.want {
+				t.Errorf("buildOptimizedDDL(%q)\n got  %q\n want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestCheckRequestedAlgorithmLock(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -250,5 +285,112 @@ func TestExtractAlterSpec_StripsAlgorithmLock(t *testing.T) {
 	want := "ADD COLUMN c INT"
 	if got != want {
 		t.Errorf("extractAlterSpec = %q, want %q", got, want)
+	}
+}
+
+// TestStripAlgorithmLockClauses_QuoteAware: only real ALGORITHM=/LOCK= options are removed;
+// text inside string literals, quoted identifiers and comments is left untouched (issue #68).
+func TestStripAlgorithmLockClauses_QuoteAware(t *testing.T) {
+	tests := []struct {
+		name, in, want string
+	}{
+		{"comment literal kept", "ALTER TABLE t ADD COLUMN c INT COMMENT 'x, lock none'",
+			"ALTER TABLE t ADD COLUMN c INT COMMENT 'x, lock none'"},
+		{"double-quoted literal kept", `ALTER TABLE t ADD COLUMN c INT COMMENT "x, algorithm=inplace"`,
+			`ALTER TABLE t ADD COLUMN c INT COMMENT "x, algorithm=inplace"`},
+		{"doubled quote inside literal", "ALTER TABLE t ADD COLUMN c INT COMMENT 'it''s, lock none'",
+			"ALTER TABLE t ADD COLUMN c INT COMMENT 'it''s, lock none'"},
+		{"backslash-escaped quote inside literal", `ALTER TABLE t ADD COLUMN c INT COMMENT 'a\', lock none'`,
+			`ALTER TABLE t ADD COLUMN c INT COMMENT 'a\', lock none'`},
+		{"string default kept", "ALTER TABLE t ADD COLUMN c VARCHAR(20) DEFAULT 'x, LOCK=NONE'",
+			"ALTER TABLE t ADD COLUMN c VARCHAR(20) DEFAULT 'x, LOCK=NONE'"},
+		{"backtick identifier kept", "ALTER TABLE t ADD COLUMN `x, lock none` INT",
+			"ALTER TABLE t ADD COLUMN `x, lock none` INT"},
+		{"block comment kept", "ALTER TABLE t ADD COLUMN c INT /* , LOCK=NONE */",
+			"ALTER TABLE t ADD COLUMN c INT /* , LOCK=NONE */"},
+		{"real trailing clause after literal removed", "ALTER TABLE t ADD COLUMN c INT COMMENT 'x, lock none', ALGORITHM=INPLACE, LOCK=NONE",
+			"ALTER TABLE t ADD COLUMN c INT COMMENT 'x, lock none'"},
+		{"real leading clause removed, literal kept", "ALTER TABLE t LOCK=NONE, ADD COLUMN c INT COMMENT 'lock none, x'",
+			"ALTER TABLE t ADD COLUMN c INT COMMENT 'lock none, x'"},
+		{"lowercase with spaces removed", "ALTER TABLE t ADD COLUMN c INT, algorithm = instant",
+			"ALTER TABLE t ADD COLUMN c INT"},
+		{"no equals sign removed", "ALTER TABLE t ADD COLUMN c INT, LOCK NONE",
+			"ALTER TABLE t ADD COLUMN c INT"},
+		{"empty literal", "ALTER TABLE t ADD COLUMN c VARCHAR(5) DEFAULT '', LOCK=NONE",
+			"ALTER TABLE t ADD COLUMN c VARCHAR(5) DEFAULT ''"},
+		{"non-ASCII literal before a clause", "ALTER TABLE t ADD COLUMN c INT COMMENT 'año, lock none', LOCK=NONE",
+			"ALTER TABLE t ADD COLUMN c INT COMMENT 'año, lock none'"},
+		{"unterminated literal left alone", "ALTER TABLE t ADD COLUMN c INT COMMENT 'x, LOCK=NONE",
+			"ALTER TABLE t ADD COLUMN c INT COMMENT 'x, LOCK=NONE"},
+		{"block comment glued after clause", "ALTER TABLE t ADD COLUMN c INT, LOCK=NONE/* online */",
+			"ALTER TABLE t ADD COLUMN c INT/* online */"},
+		{"block comment glued before leading clause", "ALTER TABLE t /*x*/LOCK=NONE, ADD COLUMN c INT",
+			"ALTER TABLE t /*x*/ADD COLUMN c INT"},
+		{"hash comment glued after clause", "ALTER TABLE t ADD COLUMN c INT, LOCK=NONE#x",
+			"ALTER TABLE t ADD COLUMN c INT#x"},
+		{"versioned comment never cut", "ALTER TABLE t ADD COLUMN c INT /*!80013 , LOCK=NONE */",
+			"ALTER TABLE t ADD COLUMN c INT /*!80013 , LOCK=NONE */"},
+		{"versioned comment after comma never cut", "ALTER TABLE t ADD COLUMN c INT, /*!80013 LOCK=NONE */",
+			"ALTER TABLE t ADD COLUMN c INT, /*!80013 LOCK=NONE */"},
+		{"versioned comment before leading clause never cut", "ALTER TABLE t /*!80013 LOCK=NONE, */ ADD COLUMN c INT",
+			"ALTER TABLE t /*!80013 LOCK=NONE, */ ADD COLUMN c INT"},
+		{"literal inside versioned comment kept", "ALTER TABLE t ADD COLUMN c INT /*!80013 COMMENT 'x, lock none' */",
+			"ALTER TABLE t ADD COLUMN c INT /*!80013 COMMENT 'x, lock none' */"},
+		{"block comment between comma and clause", "ALTER TABLE t ADD COLUMN c INT, /* online */ LOCK=NONE",
+			"ALTER TABLE t ADD COLUMN c INT"},
+		{"line comment between comma and clause", "ALTER TABLE t ADD COLUMN c INT, -- x\n LOCK=NONE",
+			"ALTER TABLE t ADD COLUMN c INT"},
+		{"clause text inside a line comment kept", "ALTER TABLE t ADD COLUMN c INT -- , LOCK=NONE",
+			"ALTER TABLE t ADD COLUMN c INT -- , LOCK=NONE"},
+		{"optimizer-hint style comment kept", "ALTER TABLE t ADD COLUMN c INT /*+ , LOCK=NONE */",
+			"ALTER TABLE t ADD COLUMN c INT /*+ , LOCK=NONE */"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stripAlgorithmLockClauses(tt.in); got != tt.want {
+				t.Errorf("stripAlgorithmLockClauses(%q)\n got  %q\n want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+// End-to-end (issue #68): the suggested DDL and the gh-ost/pt-osc --alter spec keep the
+// user's comment text.
+func TestOptimizedDDLAndAlterSpec_KeepLiteralText(t *testing.T) {
+	sql := "ALTER TABLE test ADD COLUMN c INT COMMENT 'x, lock none'"
+	parsed, err := parser.Parse(sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := ddlInput(parsed.DDLOp, mysql.ServerVersion{Major: 8, Minor: 0, Patch: 35}, 1<<20, topology.Standalone)
+	input.Parsed = parsed
+	r := Analyze(input)
+	if want := "ALTER TABLE test ADD COLUMN c INT COMMENT 'x, lock none', ALGORITHM=INSTANT;"; r.OptimizedDDL != want {
+		t.Errorf("OptimizedDDL = %q, want %q", r.OptimizedDDL, want)
+	}
+	if got := extractAlterSpec(sql); got != "ADD COLUMN c INT COMMENT 'x, lock none'" {
+		t.Errorf("extractAlterSpec = %q", got)
+	}
+}
+
+// A hint inside a versioned comment cannot be stripped from the gh-ost / pt-osc --alter
+// spec: no command is generated and the user is told why (review of #68).
+func TestVersionedHint_NoOnlineToolCommand(t *testing.T) {
+	sql := "ALTER TABLE test MODIFY COLUMN existing_col TEXT /*!80000 , ALGORITHM=COPY */"
+	parsed, err := parser.Parse(sql)
+	if err != nil {
+		t.Skipf("parser does not accept versioned comments here: %v", err)
+	}
+	input := ddlInput(parsed.DDLOp, mysql.ServerVersion{Major: 8, Minor: 0, Patch: 35}, 2<<30, topology.Standalone)
+	input.Parsed = parsed
+	r := Analyze(input)
+	if r.Method != ExecGhost {
+		t.Fatalf("Method = %s, want %s (large COPY)", r.Method, ExecGhost)
+	}
+	if r.ExecutionCommand != "" || r.AlternativeExecutionCommand != "" {
+		t.Errorf("commands generated despite a hint in a versioned comment:\n%s\n%s", r.ExecutionCommand, r.AlternativeExecutionCommand)
+	}
+	if !hasWarning(r, "versioned comment") {
+		t.Errorf("Warnings = %v, want the versioned-comment explanation", r.Warnings)
 	}
 }
