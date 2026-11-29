@@ -659,13 +659,21 @@ func analyzeDDL(input Input, result *Result) {
 	}
 
 	// Generate executable command for the primary method, and alternative when both are viable.
-	switch result.Method {
-	case ExecGhost:
+	// An ALGORITHM/LOCK option inside a versioned comment (/*!NNNNN ... */) cannot be removed
+	// from the --alter spec without rewriting the comment, so no command is generated.
+	versionedHint := hintInVersionedComment(input.Parsed.RawSQL)
+	if versionedHint && (result.Method == ExecGhost || result.Method == ExecPtOSC) {
+		result.Warnings = append(result.Warnings,
+			"An ALGORITHM/LOCK option is inside a versioned comment (/*!...*/); remove it from the statement to get the gh-ost / pt-online-schema-change command.")
+	}
+	switch {
+	case versionedHint:
+	case result.Method == ExecGhost:
 		result.ExecutionCommand = generateGhostCommand(input)
 		if result.AlternativeMethod == ExecPtOSC {
 			result.AlternativeExecutionCommand = generatePtOSCCommand(input, false)
 		}
-	case ExecPtOSC:
+	case result.Method == ExecPtOSC:
 		result.ExecutionCommand = generatePtOSCCommand(input, input.Topo.Type == topology.Galera)
 	}
 

@@ -372,3 +372,25 @@ func TestOptimizedDDLAndAlterSpec_KeepLiteralText(t *testing.T) {
 		t.Errorf("extractAlterSpec = %q", got)
 	}
 }
+
+// A hint inside a versioned comment cannot be stripped from the gh-ost / pt-osc --alter
+// spec: no command is generated and the user is told why (review of #68).
+func TestVersionedHint_NoOnlineToolCommand(t *testing.T) {
+	sql := "ALTER TABLE test MODIFY COLUMN existing_col TEXT /*!80000 , ALGORITHM=COPY */"
+	parsed, err := parser.Parse(sql)
+	if err != nil {
+		t.Skipf("parser does not accept versioned comments here: %v", err)
+	}
+	input := ddlInput(parsed.DDLOp, mysql.ServerVersion{Major: 8, Minor: 0, Patch: 35}, 2<<30, topology.Standalone)
+	input.Parsed = parsed
+	r := Analyze(input)
+	if r.Method != ExecGhost {
+		t.Fatalf("Method = %s, want %s (large COPY)", r.Method, ExecGhost)
+	}
+	if r.ExecutionCommand != "" || r.AlternativeExecutionCommand != "" {
+		t.Errorf("commands generated despite a hint in a versioned comment:\n%s\n%s", r.ExecutionCommand, r.AlternativeExecutionCommand)
+	}
+	if !hasWarning(r, "versioned comment") {
+		t.Errorf("Warnings = %v, want the versioned-comment explanation", r.Warnings)
+	}
+}
