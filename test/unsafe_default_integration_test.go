@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -53,12 +54,20 @@ func TestIntegration_UnsafeDefault_MatchesServer(t *testing.T) {
 		{"'rand()'", false},
 	}
 
-	for _, server := range []struct{ name, dsn string }{
-		{"standalone", getStandaloneDSN()},
-		{"lts", getLTSDSN()},
+	for _, server := range []struct {
+		name, dsn string
+		required  bool // fail instead of skip when unreachable
+	}{
+		// 8.0.28 rejects the USER() family with ERROR 3770 instead of 1674.
+		{"8.0.28", get8028DSN(), os.Getenv("MYSQL_8028_DSN") != ""},
+		{"standalone", getStandaloneDSN(), false},
+		{"lts", getLTSDSN(), false},
 	} {
 		t.Run(server.name, func(t *testing.T) {
 			if err := waitForMySQL(server.dsn, 30); err != nil {
+				if server.required {
+					t.Fatal("MySQL required by MYSQL_8028_DSN is not available:", err)
+				}
 				t.Skip("MySQL not available:", err)
 			}
 			db, err := sql.Open("mysql", server.dsn)

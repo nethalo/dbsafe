@@ -22,6 +22,8 @@ Integration tests for dbsafe with real MySQL instances.
 
 To run these tests:
 1. Start test databases: docker-compose -f docker-compose.test.yml up -d
+   (after pulling changes to the compose file, run `down -v` first so init scripts
+   such as test/grant-process.sql run on fresh data)
 2. Wait for healthy: docker-compose -f docker-compose.test.yml ps
 3. Run tests: go test -tags=integration ./test
 4. Cleanup: docker-compose -f docker-compose.test.yml down -v
@@ -29,6 +31,7 @@ To run these tests:
 Environment variables:
 - MYSQL_STANDALONE_DSN: DSN for standalone MySQL (default: dbsafe:test_password@tcp(localhost:13306)/testdb)
 - MYSQL_LTS_DSN: DSN for MySQL 8.4 LTS
+- MYSQL_8028_DSN: DSN for MySQL 8.0.28 (default: dbsafe:test_password@tcp(localhost:13313)/testdb)
 - PERCONA_DSN: DSN for Percona Server
 - PXC_DSN: DSN for Percona XtraDB Cluster
 - GR_DSN: DSN for Group Replication
