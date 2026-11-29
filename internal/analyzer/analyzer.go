@@ -58,6 +58,9 @@ const (
 	ExecPtOSC   ExecutionMethod = "PT-ONLINE-SCHEMA-CHANGE"
 	ExecChunked ExecutionMethod = "CHUNKED"
 	ExecRSU     ExecutionMethod = "RSU" // Rolling Schema Upgrade (Galera)
+	// ExecRewrite means the statement cannot run as written (MySQL rejects it) and must be
+	// rewritten first; no tool or direct execution is recommended.
+	ExecRewrite ExecutionMethod = "REWRITE_REQUIRED"
 )
 
 // ConnectionInfo holds non-sensitive connection details for command generation.
@@ -530,6 +533,21 @@ func analyzeDDL(input Input, result *Result) {
 		}
 	}
 
+	// ADD COLUMN ... DEFAULT (UUID()) and similar: MySQL rejects the statement outright
+	// (issue #60). Flag it before risk/method are derived so DANGEROUS is preserved.
+	unsafeFn := firstUnsafeDefaultFunc(input.Parsed.SubOperations)
+	if unsafeFn != "" {
+		result.Risk = RiskDangerous
+		// The "copies the whole table" warning would contradict "MySQL rejects it": drop it.
+		kept := result.Warnings[:0]
+		for _, w := range result.Warnings {
+			if w != defaultExprWarning {
+				kept = append(kept, w)
+			}
+		}
+		result.Warnings = append(kept, unsafeDefaultWarning(unsafeFn))
+	}
+
 	// Determine risk and method based on algorithm
 	// Note: Column validation may have already set Risk to RiskDangerous, which we preserve
 	switch result.Classification.Algorithm {
@@ -650,6 +668,18 @@ func analyzeDDL(input Input, result *Result) {
 		result.ExecutionCommand = generatePtOSCCommand(input, input.Topo.Type == topology.Galera)
 	}
 
+	// The statement cannot run as written, and gh-ost / pt-osc fail the same way on their
+	// shadow table (verified: the error also happens on an empty table). Replace the
+	// tool recommendation with the rewrite.
+	if unsafeFn != "" {
+		result.Method = ExecRewrite
+		result.AlternativeMethod = ""
+		result.MethodRationale = ""
+		result.ExecutionCommand = ""
+		result.AlternativeExecutionCommand = ""
+		result.Recommendation = unsafeDefaultRecommendation(unsafeFn)
+	}
+
 	// Build an optimized copy-paste DDL for ALTER TABLE with INSTANT/INPLACE algorithm.
 	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(input.Parsed.RawSQL)), "ALTER TABLE") {
 		result.OptimizedDDL = buildOptimizedDDL(input.Parsed.RawSQL, result.Classification)
@@ -658,8 +688,12 @@ func analyzeDDL(input Input, result *Result) {
 	// Warn when an explicit ALGORITHM=/LOCK= request conflicts with what the operation supports.
 	checkRequestedAlgorithmLock(input.Parsed, result)
 
-	// Generate rollback SQL
-	generateDDLRollback(input, result)
+	// Generate rollback SQL — not for a statement MySQL rejects: there is nothing to undo.
+	if result.Method != ExecRewrite {
+		generateDDLRollback(input, result)
+	} else {
+		result.RollbackNotes = "Nothing to roll back: MySQL rejects this statement, so it makes no change."
+	}
 }
 
 // Regexes to strip explicit ALGORITHM=/LOCK= clauses from an ALTER TABLE statement.
@@ -721,6 +755,11 @@ func lockCost(l string) int {
 // (requested mode less restrictive than the operation supports) or when the request forces
 // a more expensive mode than necessary.
 func checkRequestedAlgorithmLock(parsed *parser.ParsedSQL, result *Result) {
+	// MySQL rejects the statement for another reason, already explained; an
+	// ER_ALTER_OPERATION_NOT_SUPPORTED warning would name the wrong error.
+	if result.Method == ExecRewrite {
+		return
+	}
 	c := result.Classification
 
 	if req := algorithmCost(parsed.RequestedAlgorithm); req >= 0 {
@@ -1019,6 +1058,58 @@ func classifySubOp(subOp parser.SubOperation, meta *mysql.TableMetadata, fkCheck
 	}
 
 	return cls, warnings
+}
+
+// firstUnsafeDefaultFunc returns the first nondeterministic default function recorded by
+// the parser on any ADD COLUMN sub-operation (single-op ALTERs also populate
+// SubOperations), or "" if there is none.
+func firstUnsafeDefaultFunc(subOps []parser.SubOperation) string {
+	for _, s := range subOps {
+		if s.Op == parser.AddColumn && s.UnsafeDefaultFunc != "" {
+			return s.UnsafeDefaultFunc
+		}
+	}
+	return ""
+}
+
+// unsafeFuncDisplay renders a parser function name (lowercase, e.g. "uuid") as "UUID()".
+func unsafeFuncDisplay(fn string) string {
+	return strings.ToUpper(fn) + "()"
+}
+
+// unsafeDefaultWarning explains why ADD COLUMN ... DEFAULT (<fn>) is rejected and how to
+// rewrite it. Behavior verified on MySQL 8.0.28, 8.0.46 and 8.4.13 (issue #60).
+func unsafeDefaultWarning(fn string) string {
+	if parser.DefaultFuncDisallowed(fn) {
+		return fmt.Sprintf(
+			"DEFAULT (...) uses %s: MySQL will reject this statement with ERROR 3770 because this function is not allowed in a DEFAULT expression at all, "+
+				"on any version or setting. Remove it from the column definition; if existing rows need a value, backfill them in chunks after adding the column.",
+			unsafeFuncDisplay(fn))
+	}
+	older := ""
+	switch fn {
+	case "user", "current_user", "session_user", "system_user":
+		older = "; older 8.0 releases reject it with ERROR 3770 because they do not allow this function in a DEFAULT at all"
+	}
+	return fmt.Sprintf(
+		"DEFAULT (...) uses %s: MySQL will reject this statement with ERROR 1674 (unsafe for replication)%s. "+
+			"This happens with any ALGORITHM, even on an empty table and with binary logging off; only binlog_format=STATEMENT accepts it. "+
+			"gh-ost and pt-online-schema-change fail the same way. Instead, add the column without this default, "+
+			"backfill existing rows in chunks, then set the default with ALTER TABLE ... ALTER COLUMN ... SET DEFAULT (...), which does not touch existing rows.",
+		unsafeFuncDisplay(fn), older)
+}
+
+// unsafeDefaultRecommendation is the recommendation shown instead of a method when the
+// ADD COLUMN default makes MySQL reject the statement.
+func unsafeDefaultRecommendation(fn string) string {
+	if parser.DefaultFuncDisallowed(fn) {
+		return fmt.Sprintf("Do not run this ALTER as written: MySQL does not allow %s in a DEFAULT expression. Remove it from the column definition.", unsafeFuncDisplay(fn))
+	}
+	return fmt.Sprintf(
+		"Do not run this ALTER as written: MySQL rejects it because the DEFAULT uses %s. "+
+			"Rewrite it in three steps: (1) ADD COLUMN without that default, (2) backfill existing rows in chunks, "+
+			"(3) ALTER TABLE ... ALTER COLUMN ... SET DEFAULT (...).",
+		unsafeFuncDisplay(fn))
 }
 
 // defaultExprWarning explains why ADD COLUMN ... DEFAULT (expr) cannot run online.
@@ -1414,7 +1505,7 @@ func applyAuroraWarnings(input Input, result *Result) {
 func applyGaleraWarnings(input Input, result *Result) {
 	// DDL: warn about TOI impact
 	if result.StatementType == parser.DDL && input.Topo.GaleraOSUMethod == "TOI" {
-		if result.Classification.Algorithm != AlgoInstant {
+		if result.Classification.Algorithm != AlgoInstant && result.Method != ExecRewrite {
 			result.ClusterWarnings = append(result.ClusterWarnings, fmt.Sprintf(
 				"TOI will execute this DDL on ALL %d nodes simultaneously. Consider RSU for large operations: SET wsrep_OSU_method=RSU; then run ALTER on each node individually.",
 				input.Topo.GaleraClusterSize,
@@ -1744,6 +1835,10 @@ END WHILE;
 // or nil if no significant extra space is required (INSTANT algorithm or table < 100 MB).
 // Must be called after applyTopologyWarnings so that the final Method is reflected.
 func estimateDiskSpace(input Input, result *Result) *DiskSpaceEstimate {
+	// MySQL rejects the statement (issue #60): no copy will ever be made.
+	if result.Method == ExecRewrite {
+		return nil
+	}
 	const threshold = 100 * 1024 * 1024 // 100 MB
 
 	// INSTANT algorithm needs no extra disk space

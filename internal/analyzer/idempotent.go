@@ -11,6 +11,10 @@ import (
 // existence check, making it safe to re-run. Returns (sp, warning): if the
 // operation is unsupported, sp is empty and warning explains why.
 func GenerateIdempotentSP(parsed *parser.ParsedSQL, database, table string) (sp string, warning string) {
+	// Never wrap a statement MySQL rejects (issue #60): the procedure would just fail.
+	if fn := firstUnsafeDefaultFunc(parsed.SubOperations); fn != "" {
+		return "", fmt.Sprintf("Cannot generate idempotent SP: MySQL rejects this statement (the DEFAULT uses %s).", unsafeFuncDisplay(fn))
+	}
 	procName := fmt.Sprintf("dbsafe_idempotent_%s_%s", sanitizeIdent(database), sanitizeIdent(table))
 	ddl := parsed.RawSQL
 
