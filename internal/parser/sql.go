@@ -93,24 +93,29 @@ type SubOperation struct {
 	ColumnName        string   // ADD/DROP/MODIFY/CHANGE COLUMN (new name for CHANGE)
 	OldColumnName     string   // CHANGE COLUMN original name
 	NewColumnType     string   // CHANGE/MODIFY COLUMN base type
-	NewColumnCharset  string   // MODIFY COLUMN explicit CHARACTER SET
+	NewColumnCharset  string   // MODIFY/CHANGE COLUMN explicit CHARACTER SET
 	NewColumnNullable *bool    // MODIFY COLUMN NULL/NOT NULL
-	IsFirstAfter      bool     // ADD/MODIFY COLUMN ... FIRST|AFTER
+	IsFirstAfter      bool     // ADD/MODIFY/CHANGE COLUMN ... FIRST|AFTER
 	IndexName         string   // ADD/DROP INDEX, ADD FK, RENAME INDEX
 	IndexColumns      []string // ADD PRIMARY KEY / ADD INDEX columns
 	IsUniqueIndex     bool     // ADD UNIQUE KEY/INDEX
-	HasAutoIncrement  bool     // ADD COLUMN ... AUTO_INCREMENT
+	HasAutoIncrement  bool     // ADD/MODIFY/CHANGE COLUMN ... AUTO_INCREMENT
 	HasNotNull        bool     // ADD COLUMN ... NOT NULL
 	HasDefaultExpr    bool     // ADD COLUMN ... DEFAULT (expr) on any added column
 	UnsafeDefaultFunc string   // ADD COLUMN ... DEFAULT (expr) calling a function MySQL rejects there (lowercase name, e.g. "uuid"); "" if none. See DefaultFuncDisallowed.
-	IsGeneratedStored bool     // ADD/MODIFY ... AS (...) STORED
-	IsGeneratedColumn bool     // ADD/MODIFY ... AS (...) expression
+	IsGeneratedStored bool     // ADD/MODIFY/CHANGE ... AS (...) STORED
+	IsGeneratedColumn bool     // ADD/MODIFY/CHANGE ... AS (...) expression
 	NewEngine         string   // ENGINE=<name>
 	CheckExpr         string   // ADD CONSTRAINT CHECK (expr)
 
 	// OnlyGeneratedColumns: ADD COLUMN where every added column is a VIRTUAL generated column.
 	// The zero value (false) means "at least one regular column", the safe default.
 	OnlyGeneratedColumns bool
+
+	// NewColumnCollation: MODIFY/CHANGE COLUMN explicit COLLATE clause (lowercase), "" if none.
+	NewColumnCollation string
+	// NewColumnBinary: MODIFY/CHANGE COLUMN has the BINARY attribute (binary collation of the charset).
+	NewColumnBinary bool
 }
 
 // ParsedSQL holds the result of parsing a SQL statement.
@@ -127,17 +132,17 @@ type ParsedSQL struct {
 	OldColumnName      string         // for CHANGE COLUMN
 	NewColumnName      string         // for CHANGE COLUMN
 	NewColumnType      string         // for CHANGE/MODIFY COLUMN: the new column type (e.g. "decimal(14,4)")
-	NewColumnCharset   string         // for MODIFY COLUMN: explicit CHARACTER SET clause if present (lowercase)
+	NewColumnCharset   string         // for MODIFY/CHANGE COLUMN: explicit CHARACTER SET clause if present (lowercase)
 	NewColumnNullable  *bool          // for MODIFY COLUMN: nil=unspecified, *true=NULL, *false=NOT NULL
 	ColumnDef          string         // full column definition for ADD COLUMN
-	IsFirstAfter       bool           // ADD COLUMN/MODIFY COLUMN ... FIRST or AFTER
+	IsFirstAfter       bool           // ADD/MODIFY/CHANGE COLUMN ... FIRST or AFTER
 	IndexName          string         // for ADD/DROP INDEX
 	HasNotNull         bool           // ADD COLUMN ... NOT NULL
 	HasDefault         bool           // ADD COLUMN ... DEFAULT
 	HasDefaultExpr     bool           // ADD COLUMN ... DEFAULT (expr): parenthesized expression default, forces COPY
-	HasAutoIncrement   bool           // ADD COLUMN ... AUTO_INCREMENT
-	IsGeneratedStored  bool           // ADD/MODIFY COLUMN ... AS (...) STORED
-	IsGeneratedColumn  bool           // ADD/MODIFY COLUMN has an AS (...) expression (STORED or VIRTUAL)
+	HasAutoIncrement   bool           // ADD/MODIFY/CHANGE COLUMN ... AUTO_INCREMENT
+	IsGeneratedStored  bool           // ADD/MODIFY/CHANGE COLUMN ... AS (...) STORED
+	IsGeneratedColumn  bool           // ADD/MODIFY/CHANGE COLUMN has an AS (...) expression (STORED or VIRTUAL)
 	SubOperations      []SubOperation // for multi-op ALTER TABLE: per-sub-op details
 	TablespaceName     string         // for ALTER TABLESPACE
 	NewTablespaceName  string         // for ALTER TABLESPACE ... RENAME TO
@@ -149,6 +154,11 @@ type ParsedSQL struct {
 	NewIndexName       string         // for RENAME INDEX: the new index name
 	RequestedAlgorithm string         // explicit ALGORITHM=... clause (lowercase: instant/inplace/copy/default), "" if absent
 	RequestedLock      string         // explicit LOCK=... clause (lowercase: none/shared/exclusive/default), "" if absent
+
+	// NewColumnCollation: MODIFY/CHANGE COLUMN explicit COLLATE clause (lowercase), "" if none.
+	NewColumnCollation string
+	// NewColumnBinary: MODIFY/CHANGE COLUMN has the BINARY attribute (binary collation of the charset).
+	NewColumnBinary bool
 }
 
 var (
@@ -380,6 +390,8 @@ func classifyAlterTable(alter *sqlparser.AlterTable, result *ParsedSQL) {
 	result.OldColumnName = subOp.OldColumnName
 	result.NewColumnType = subOp.NewColumnType
 	result.NewColumnCharset = subOp.NewColumnCharset
+	result.NewColumnCollation = subOp.NewColumnCollation
+	result.NewColumnBinary = subOp.NewColumnBinary
 	result.NewColumnNullable = subOp.NewColumnNullable
 	result.IsFirstAfter = subOp.IsFirstAfter
 	result.IndexName = subOp.IndexName
@@ -555,8 +567,11 @@ func extractAlterOpDetails(opt sqlparser.AlterOption) SubOperation {
 			if o.NewColDefinition.Type.Charset.Name != "" {
 				subOp.NewColumnCharset = strings.ToLower(o.NewColDefinition.Type.Charset.Name)
 			}
+			subOp.NewColumnBinary = o.NewColDefinition.Type.Charset.Binary
 			if o.NewColDefinition.Type.Options != nil {
 				subOp.NewColumnNullable = o.NewColDefinition.Type.Options.Null
+				subOp.NewColumnCollation = strings.ToLower(o.NewColDefinition.Type.Options.Collate)
+				subOp.HasAutoIncrement = o.NewColDefinition.Type.Options.Autoincrement
 				if o.NewColDefinition.Type.Options.As != nil {
 					subOp.IsGeneratedColumn = true
 					if o.NewColDefinition.Type.Options.Storage == sqlparser.StoredStorage {
@@ -574,6 +589,19 @@ func extractAlterOpDetails(opt sqlparser.AlterOption) SubOperation {
 		subOp.ColumnName = o.NewColDefinition.Name.String() // new column name
 		if o.NewColDefinition.Type != nil {
 			subOp.NewColumnType = baseColumnTypeString(o.NewColDefinition.Type)
+			subOp.NewColumnCharset = strings.ToLower(o.NewColDefinition.Type.Charset.Name)
+			subOp.NewColumnBinary = o.NewColDefinition.Type.Charset.Binary
+			if opts := o.NewColDefinition.Type.Options; opts != nil {
+				subOp.NewColumnCollation = strings.ToLower(opts.Collate)
+				subOp.HasAutoIncrement = opts.Autoincrement
+				if opts.As != nil {
+					subOp.IsGeneratedColumn = true
+					subOp.IsGeneratedStored = opts.Storage == sqlparser.StoredStorage
+				}
+			}
+		}
+		if o.First || o.After != nil {
+			subOp.IsFirstAfter = true // column reorder (issue #65)
 		}
 
 	case *sqlparser.AddIndexDefinition:

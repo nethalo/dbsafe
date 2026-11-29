@@ -76,6 +76,7 @@ type ColumnInfo struct {
 	Collation          *string
 	IsStoredGenerated  bool // true when EXTRA contains "STORED GENERATED"
 	IsVirtualGenerated bool // true when EXTRA contains "VIRTUAL GENERATED"
+	IsAutoIncrement    bool // true when EXTRA contains "auto_increment"
 }
 
 // escapeIdentifier safely escapes a MySQL identifier (database, table, column name)
@@ -391,6 +392,9 @@ func getColumns(ctx context.Context, db *sql.DB, database, table string) ([]Colu
 		}
 		if extra.Valid && strings.Contains(strings.ToUpper(extra.String), "STORED GENERATED") {
 			c.IsStoredGenerated = true
+		}
+		if extra.Valid && strings.Contains(strings.ToLower(extra.String), "auto_increment") {
+			c.IsAutoIncrement = true
 		}
 
 		result = append(result, c)
