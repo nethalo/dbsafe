@@ -33,6 +33,8 @@ func TestIntegration_AddColumnDefault_MatchesServer(t *testing.T) {
 		{"expression in second ADD of a compound ALTER", "ADD COLUMN x INT, ADD COLUMN j JSON DEFAULT (JSON_OBJECT())", analyzer.AlgoCopy},
 		{"plain literal stays INSTANT", "ADD COLUMN n INT DEFAULT 0", analyzer.AlgoInstant},
 		{"CURRENT_TIMESTAMP stays INSTANT", "ADD COLUMN ts2 TIMESTAMP DEFAULT CURRENT_TIMESTAMP", analyzer.AlgoInstant},
+		// Changing the default of an existing column is metadata-only even with an expression.
+		{"SET DEFAULT (expr) on existing column stays INSTANT", "ALTER COLUMN age SET DEFAULT (1)", analyzer.AlgoInstant},
 	}
 	order := []analyzer.Algorithm{analyzer.AlgoInstant, analyzer.AlgoInplace, analyzer.AlgoCopy}
 
