@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and 
 ## [Unreleased]
 
 ### Fixed
-- An explicit `ALGORITHM=INPLACE` / `ALGORITHM=COPY` (or a stricter `LOCK=`) in the statement was ignored: dbsafe reported the cheaper verdict (e.g. `ADD COLUMN ..., ALGORITHM=INPLACE` as INSTANT without rebuild) although MySQL runs what is asked. The classification, risk, recommendation and disk estimate now describe what runs; the warning and the suggested DDL still point at the cheaper mode. `LOCK=` without `ALGORITHM=` keeps an INSTANT operation INSTANT, and `ALGORITHM=COPY, LOCK=NONE` is flagged as rejected. Verified on MySQL 8.0.28, 8.0.46 and 8.4.13 (#72)
+- An explicit `ALGORITHM=INPLACE` / `ALGORITHM=COPY` (or a stricter `LOCK=`) in the statement was ignored: dbsafe reported the cheaper verdict (e.g. `ADD COLUMN ..., ALGORITHM=INPLACE` as INSTANT without rebuild) although MySQL runs what is asked. The classification, risk, recommendation and disk estimate now describe what runs; the warning and the suggested DDL still point at the cheaper mode. `LOCK=` without `ALGORITHM=` keeps an INSTANT operation INSTANT, `ALGORITHM=COPY, LOCK=NONE` is flagged as rejected, the per-sub-operation list follows the requested algorithm, the recommendation starts with "Remove ALGORITHM=..." when the clause is what makes it expensive, and `LOCK=EXCLUSIVE` is described as blocking reads too. Verified on MySQL 8.0.28, 8.0.46 and 8.4.13 (#72)
 
 ## [0.6.7] - 2026-11-29
 

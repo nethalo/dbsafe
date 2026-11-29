@@ -117,3 +117,51 @@ func TestRequestedAlgorithmLock_NoEscalationWhenAlreadyInplace(t *testing.T) {
 		t.Errorf("8.0.5: %s warnings=%v", r.Classification.Algorithm, r.Warnings)
 	}
 }
+
+// Review follow-ups: texts and the per-sub-op breakdown follow what runs.
+func TestRequestedAlgorithmLock_TextsAndBreakdown(t *testing.T) {
+	// LOCK=EXCLUSIVE blocks reads too: the recommendation must not say reads are allowed.
+	for _, sql := range []string{
+		"ALTER TABLE test ADD INDEX k2 (existing_col), LOCK=EXCLUSIVE",
+		"ALTER TABLE test ADD COLUMN n INT, ALGORITHM=COPY, LOCK=EXCLUSIVE",
+	} {
+		r := Analyze(requestedInput(t, sql))
+		if strings.Contains(r.Recommendation, "Reads allowed") || !strings.Contains(r.Recommendation, "reads") {
+			t.Errorf("%s: Recommendation = %q, want it to say reads are blocked", sql, r.Recommendation)
+		}
+	}
+	// A rejected LOCK names the lock that is actually required.
+	r := Analyze(requestedInput(t, "ALTER TABLE test ADD INDEX k2 (existing_col), ALGORITHM=COPY, LOCK=NONE"))
+	if !hasWarning(r, "requires LOCK=SHARED") || hasWarning(r, "requires LOCK=NONE") {
+		t.Errorf("Warnings = %v, want 'requires LOCK=SHARED'", r.Warnings)
+	}
+	// A needless ALGORITHM=COPY: the recommendation first says to remove it.
+	r = Analyze(requestedInput(t, "ALTER TABLE test ADD COLUMN n INT, ALGORITHM=COPY"))
+	if !strings.HasPrefix(r.Recommendation, "Remove ALGORITHM=COPY") || !strings.Contains(r.Recommendation, "INSTANT") {
+		t.Errorf("Recommendation = %q, want it to start with the advice to remove ALGORITHM=COPY", r.Recommendation)
+	}
+	// Compound: no sub-operation is cheaper than what the statement runs.
+	for _, tc := range []struct {
+		sql  string
+		want Algorithm
+	}{
+		{"ALTER TABLE test ADD COLUMN n INT, ALTER COLUMN existing_col SET DEFAULT 'x', ALGORITHM=INPLACE", AlgoInplace},
+		{"ALTER TABLE test ADD COLUMN n INT, ADD INDEX k2 (existing_col), ALGORITHM=COPY", AlgoCopy},
+	} {
+		r := Analyze(requestedInput(t, tc.sql))
+		if r.Classification.Algorithm != tc.want {
+			t.Fatalf("%s: combined %s, want %s", tc.sql, r.Classification.Algorithm, tc.want)
+		}
+		for i, sr := range r.SubOpResults {
+			if sr.Classification.Algorithm != tc.want {
+				t.Errorf("%s: sub-op %d (%s) = %s, want %s", tc.sql, i, sr.Op, sr.Classification.Algorithm, tc.want)
+			}
+		}
+	}
+	// ALGORITHM=INPLACE on a compound: the ADD COLUMN sub-op rebuilds, SET DEFAULT does not.
+	r = Analyze(requestedInput(t, "ALTER TABLE test ADD COLUMN n INT, ALTER COLUMN existing_col SET DEFAULT 'x', ALGORITHM=INPLACE"))
+	if !r.SubOpResults[0].Classification.RebuildsTable || r.SubOpResults[1].Classification.RebuildsTable {
+		t.Errorf("sub-op rebuild flags = %v/%v, want true/false",
+			r.SubOpResults[0].Classification.RebuildsTable, r.SubOpResults[1].Classification.RebuildsTable)
+	}
+}
