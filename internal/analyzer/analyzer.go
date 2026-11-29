@@ -535,6 +535,14 @@ func analyzeDDL(input Input, result *Result) {
 		result.Warnings = append(kept, unsafeDefaultWarning(unsafeFn))
 	}
 
+	// An explicit, valid but more expensive ALGORITHM= (or stricter LOCK=) in the statement
+	// is what MySQL runs (issue #72): risk, method and disk estimate follow it. The natural
+	// classification is kept for the suggested DDL and the "more expensive" warning.
+	natural := result.Classification
+	if unsafeFn == "" {
+		result.Classification = applyRequestedAlgorithmLock(natural, input.Parsed, input.Meta)
+	}
+
 	// Determine risk and method based on algorithm
 	// Note: Column validation may have already set Risk to RiskDangerous, which we preserve
 	switch result.Classification.Algorithm {
@@ -677,11 +685,11 @@ func analyzeDDL(input Input, result *Result) {
 
 	// Build an optimized copy-paste DDL for ALTER TABLE with INSTANT/INPLACE algorithm.
 	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(input.Parsed.RawSQL)), "ALTER TABLE") {
-		result.OptimizedDDL = buildOptimizedDDL(input.Parsed.RawSQL, result.Classification)
+		result.OptimizedDDL = buildOptimizedDDL(input.Parsed.RawSQL, natural)
 	}
 
 	// Warn when an explicit ALGORITHM=/LOCK= request conflicts with what the operation supports.
-	checkRequestedAlgorithmLock(input.Parsed, result)
+	checkRequestedAlgorithmLock(input.Parsed, natural, result)
 
 	// Generate rollback SQL — not for a statement MySQL rejects: there is nothing to undo.
 	if result.Method != ExecRewrite {
@@ -914,17 +922,71 @@ func lockCost(l string) int {
 	return -1
 }
 
+// applyRequestedAlgorithmLock returns what MySQL runs when the statement asks for a valid but
+// more expensive ALGORITHM, or a stricter LOCK, than the operation needs (issue #72). A
+// request MySQL rejects (cheaper than supported) leaves c unchanged; the warning covers it.
+// Verified on 8.0.28, 8.0.46 and 8.4.13:
+//   - ALGORITHM=INPLACE on an INSTANT operation runs INPLACE; ADD/DROP of a regular column
+//     then rebuilds the table, other operations (SET DEFAULT, ...) do not;
+//   - ALGORITHM=COPY always copies the table (LOCK=SHARED unless EXCLUSIVE is asked);
+//   - LOCK= without ALGORITHM= leaves an INSTANT operation INSTANT, and is honored by an
+//     INPLACE or COPY one (ADD INDEX, LOCK=SHARED blocks writes).
+func applyRequestedAlgorithmLock(c DDLClassification, p *parser.ParsedSQL, meta *mysql.TableMetadata) DDLClassification {
+	nat := algorithmCost(string(c.Algorithm))
+	if nat < 0 {
+		return c // DEPENDS or unclassified
+	}
+	req := algorithmCost(p.RequestedAlgorithm)
+	if req >= 0 && req < nat {
+		return c // rejected by MySQL
+	}
+	out := c
+	if req > nat {
+		reqName := strings.ToUpper(p.RequestedAlgorithm)
+		switch Algorithm(reqName) {
+		case AlgoInplace:
+			out = DDLClassification{Algorithm: AlgoInplace, Lock: LockNone,
+				RebuildsTable: c.RebuildsTable || requestedInplaceRebuilds(p, meta)}
+		case AlgoCopy:
+			out = DDLClassification{Algorithm: AlgoCopy, Lock: LockShared, RebuildsTable: true}
+		}
+		out.Notes = fmt.Sprintf("Runs as requested with ALGORITHM=%s; the operation itself supports ALGORITHM=%s.", reqName, c.Algorithm)
+	}
+	if out.Algorithm != AlgoInstant {
+		if l := lockCost(p.RequestedLock); l > lockCost(string(out.Lock)) {
+			out.Lock = LockLevel(strings.ToUpper(p.RequestedLock))
+		}
+	}
+	return out
+}
+
+// requestedInplaceRebuilds reports whether forcing ALGORITHM=INPLACE on an INSTANT statement
+// rebuilds the table: it does when any operation is an ADD/DROP of a regular column (the
+// same fallback as a compound ALTER that cannot run INSTANT, issue #63).
+func requestedInplaceRebuilds(p *parser.ParsedSQL, meta *mysql.TableMetadata) bool {
+	ops := p.SubOperations
+	if len(ops) == 0 {
+		ops = []parser.SubOperation{{Op: p.DDLOp, ColumnName: p.ColumnName}}
+	}
+	for _, op := range ops {
+		if instantFallbackRebuilds(op, meta) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkRequestedAlgorithmLock compares an explicit ALGORITHM=/LOCK= request in the statement
-// against the analyzed classification and warns when MySQL would reject the statement
+// against the operation's own classification c (and, for the lock, against what runs:
+// result.Classification) and warns when MySQL would reject the statement
 // (requested mode less restrictive than the operation supports) or when the request forces
 // a more expensive mode than necessary.
-func checkRequestedAlgorithmLock(parsed *parser.ParsedSQL, result *Result) {
+func checkRequestedAlgorithmLock(parsed *parser.ParsedSQL, c DDLClassification, result *Result) {
 	// MySQL rejects the statement for another reason, already explained; an
 	// ER_ALTER_OPERATION_NOT_SUPPORTED warning would name the wrong error.
 	if result.Method == ExecRewrite {
 		return
 	}
-	c := result.Classification
 
 	if req := algorithmCost(parsed.RequestedAlgorithm); req >= 0 {
 		supported := algorithmCost(string(c.Algorithm))
@@ -953,8 +1015,10 @@ func checkRequestedAlgorithmLock(parsed *parser.ParsedSQL, result *Result) {
 		))
 	}
 
+	// The lock is checked against what runs: ALGORITHM=COPY, LOCK=NONE is rejected even
+	// when the operation itself would support LOCK=NONE.
 	if req := lockCost(parsed.RequestedLock); req >= 0 {
-		supported := lockCost(string(c.Lock))
+		supported := lockCost(string(result.Classification.Lock))
 		if supported >= 0 && req < supported {
 			result.Warnings = append(result.Warnings, fmt.Sprintf(
 				"Requested LOCK=%s is not supported for this operation (requires LOCK=%s). MySQL will reject this statement.",
