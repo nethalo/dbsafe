@@ -144,7 +144,8 @@ type Result struct {
 	// Idempotent stored procedure (when --idempotent is set)
 	IdempotentSP string
 
-	// OptimizedDDL is the original ALTER TABLE with explicit ALGORITHM and LOCK hints appended,
+	// OptimizedDDL is the original ALTER TABLE with an explicit ALGORITHM hint (plus LOCK for
+	// INPLACE; MySQL rejects any LOCK other than DEFAULT with INSTANT) appended,
 	// ready to copy-paste. Only set for ALTER TABLE with INSTANT or INPLACE algorithm.
 	OptimizedDDL string
 }
@@ -721,6 +722,11 @@ func buildOptimizedDDL(rawSQL string, c DDLClassification) string {
 	}
 	sql := strings.TrimRight(strings.TrimSpace(rawSQL), ";")
 	sql = stripAlgorithmLockClauses(sql)
+	// MySQL only accepts LOCK=DEFAULT with ALGORITHM=INSTANT; an explicit LOCK=NONE fails
+	// with ERROR 1221 (issue #64). INSTANT never locks, so the clause adds nothing.
+	if c.Algorithm == AlgoInstant {
+		return fmt.Sprintf("%s, ALGORITHM=INSTANT;", sql)
+	}
 	return fmt.Sprintf("%s, ALGORITHM=%s, LOCK=%s;", sql, c.Algorithm, c.Lock)
 }
 
@@ -778,6 +784,15 @@ func checkRequestedAlgorithmLock(parsed *parser.ParsedSQL, result *Result) {
 				strings.ToUpper(parsed.RequestedAlgorithm), c.Algorithm,
 			))
 		}
+	}
+
+	// ALGORITHM=INSTANT with an explicit LOCK=NONE/SHARED/EXCLUSIVE is a usage error in
+	// MySQL (ERROR 1221) whatever the operation; only LOCK=DEFAULT is accepted (issue #64).
+	if strings.EqualFold(parsed.RequestedAlgorithm, "instant") && lockCost(parsed.RequestedLock) >= 0 {
+		result.Warnings = append(result.Warnings, fmt.Sprintf(
+			"ALGORITHM=INSTANT cannot be combined with LOCK=%s: MySQL will reject this statement with ERROR 1221. Remove the LOCK clause (INSTANT never locks the table).",
+			strings.ToUpper(parsed.RequestedLock),
+		))
 	}
 
 	if req := lockCost(parsed.RequestedLock); req >= 0 {

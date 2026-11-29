@@ -60,12 +60,43 @@ func TestStripAlgorithmLockClauses(t *testing.T) {
 func TestBuildOptimizedDDL_NoDuplicateClauses(t *testing.T) {
 	c := DDLClassification{Algorithm: AlgoInstant, Lock: LockNone}
 	got := buildOptimizedDDL("ALTER TABLE t ADD COLUMN c INT, ALGORITHM=INPLACE, LOCK=NONE;", c)
-	want := "ALTER TABLE t ADD COLUMN c INT, ALGORITHM=INSTANT, LOCK=NONE;"
+	want := "ALTER TABLE t ADD COLUMN c INT, ALGORITHM=INSTANT;"
 	if got != want {
 		t.Errorf("buildOptimizedDDL = %q, want %q", got, want)
 	}
 	if strings.Count(strings.ToUpper(got), "ALGORITHM") != 1 {
 		t.Errorf("OptimizedDDL contains duplicated ALGORITHM clause: %q", got)
+	}
+}
+
+// MySQL only accepts LOCK=DEFAULT (or no LOCK clause) with ALGORITHM=INSTANT: any explicit
+// LOCK=NONE/SHARED/EXCLUSIVE fails with ERROR 1221 (issue #64, verified on 8.0.28, 8.0.46,
+// 8.4.13). INPLACE keeps its LOCK clause.
+func TestBuildOptimizedDDL_LockClauseByAlgorithm(t *testing.T) {
+	tests := []struct {
+		name string
+		sql  string
+		c    DDLClassification
+		want string
+	}{
+		{"instant: no LOCK clause", "ALTER TABLE t ADD COLUMN c INT", DDLClassification{Algorithm: AlgoInstant, Lock: LockNone},
+			"ALTER TABLE t ADD COLUMN c INT, ALGORITHM=INSTANT;"},
+		{"instant: user LOCK=NONE stripped", "ALTER TABLE t ADD COLUMN c INT, ALGORITHM=INSTANT, LOCK=NONE;", DDLClassification{Algorithm: AlgoInstant, Lock: LockNone},
+			"ALTER TABLE t ADD COLUMN c INT, ALGORITHM=INSTANT;"},
+		{"instant: leading LOCK clause stripped", "ALTER TABLE t LOCK=NONE, ADD COLUMN c INT", DDLClassification{Algorithm: AlgoInstant, Lock: LockNone},
+			"ALTER TABLE t ADD COLUMN c INT, ALGORITHM=INSTANT;"},
+		{"inplace keeps LOCK=NONE", "ALTER TABLE t ADD INDEX ix (c)", DDLClassification{Algorithm: AlgoInplace, Lock: LockNone},
+			"ALTER TABLE t ADD INDEX ix (c), ALGORITHM=INPLACE, LOCK=NONE;"},
+		{"inplace keeps LOCK=SHARED", "ALTER TABLE t ADD COLUMN id2 INT AUTO_INCREMENT UNIQUE", DDLClassification{Algorithm: AlgoInplace, Lock: LockShared},
+			"ALTER TABLE t ADD COLUMN id2 INT AUTO_INCREMENT UNIQUE, ALGORITHM=INPLACE, LOCK=SHARED;"},
+		{"copy: no suggestion", "ALTER TABLE t MODIFY c TEXT", DDLClassification{Algorithm: AlgoCopy, Lock: LockShared}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := buildOptimizedDDL(tt.sql, tt.c); got != tt.want {
+				t.Errorf("buildOptimizedDDL = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -120,6 +151,46 @@ func TestCheckRequestedAlgorithmLock(t *testing.T) {
 			reqAlgo:   "default",
 			classAlgo: AlgoInplace,
 			classLock: LockNone,
+		},
+		{
+			name:          "instant with explicit LOCK=NONE is rejected (1221)",
+			reqAlgo:       "instant",
+			reqLock:       "none",
+			classAlgo:     AlgoInstant,
+			classLock:     LockNone,
+			wantWarnCount: 1,
+			wantSubstring: "ERROR 1221",
+		},
+		{
+			name:          "instant with explicit LOCK=SHARED is rejected (1221)",
+			reqAlgo:       "instant",
+			reqLock:       "shared",
+			classAlgo:     AlgoInstant,
+			classLock:     LockNone,
+			wantWarnCount: 1,
+			wantSubstring: "ERROR 1221",
+		},
+		{
+			name:      "instant with LOCK=DEFAULT is fine",
+			reqAlgo:   "instant",
+			reqLock:   "default",
+			classAlgo: AlgoInstant,
+			classLock: LockNone,
+		},
+		{
+			name:      "LOCK=NONE without ALGORITHM is fine",
+			reqLock:   "none",
+			classAlgo: AlgoInstant,
+			classLock: LockNone,
+		},
+		{
+			name:          "instant+LOCK=NONE on an INPLACE-only op: both problems reported",
+			reqAlgo:       "instant",
+			reqLock:       "none",
+			classAlgo:     AlgoInplace,
+			classLock:     LockNone,
+			wantWarnCount: 2,
+			wantSubstring: "not supported",
 		},
 		{
 			name:      "depends classification is not validated",
