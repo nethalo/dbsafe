@@ -1447,9 +1447,10 @@ func TestSpec_9_1_MultiOp_DropIndexedColumn_DowngradesInstant(t *testing.T) {
 	if len(result.SubOpResults) != 2 {
 		t.Fatalf("SubOpResults len = %d, want 2", len(result.SubOpResults))
 	}
-	// ADD_COLUMN should be INSTANT
-	if result.SubOpResults[0].Classification.Algorithm != AlgoInstant {
-		t.Errorf("SubOpResults[0] (ADD_COLUMN) Algorithm = %q, want INSTANT", result.SubOpResults[0].Classification.Algorithm)
+	// ADD_COLUMN alone would be INSTANT, but the statement runs INPLACE, so it falls back
+	// to INPLACE with a rebuild (issue #63).
+	if c := result.SubOpResults[0].Classification; c.Algorithm != AlgoInplace || !c.RebuildsTable {
+		t.Errorf("SubOpResults[0] (ADD_COLUMN) = %q/rebuild=%v, want INPLACE/rebuild=true", c.Algorithm, c.RebuildsTable)
 	}
 	// DROP_COLUMN should be INPLACE (downgraded from INSTANT due to index)
 	if result.SubOpResults[1].Classification.Algorithm != AlgoInplace {

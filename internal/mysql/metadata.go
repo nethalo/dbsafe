@@ -67,14 +67,15 @@ type TriggerInfo struct {
 
 // ColumnInfo describes a single column in a table.
 type ColumnInfo struct {
-	Name              string
-	Type              string
-	Nullable          bool
-	Default           *string
-	Position          int
-	CharacterSet      *string
-	Collation         *string
-	IsStoredGenerated bool // true when EXTRA contains "STORED GENERATED"
+	Name               string
+	Type               string
+	Nullable           bool
+	Default            *string
+	Position           int
+	CharacterSet       *string
+	Collation          *string
+	IsStoredGenerated  bool // true when EXTRA contains "STORED GENERATED"
+	IsVirtualGenerated bool // true when EXTRA contains "VIRTUAL GENERATED"
 }
 
 // escapeIdentifier safely escapes a MySQL identifier (database, table, column name)
@@ -384,6 +385,9 @@ func getColumns(ctx context.Context, db *sql.DB, database, table string) ([]Colu
 		}
 		if collation.Valid {
 			c.Collation = &collation.String
+		}
+		if extra.Valid && strings.Contains(strings.ToUpper(extra.String), "VIRTUAL GENERATED") {
+			c.IsVirtualGenerated = true
 		}
 		if extra.Valid && strings.Contains(strings.ToUpper(extra.String), "STORED GENERATED") {
 			c.IsStoredGenerated = true
