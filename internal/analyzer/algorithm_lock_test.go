@@ -252,3 +252,66 @@ func TestExtractAlterSpec_StripsAlgorithmLock(t *testing.T) {
 		t.Errorf("extractAlterSpec = %q, want %q", got, want)
 	}
 }
+
+// TestStripAlgorithmLockClauses_QuoteAware: only real ALGORITHM=/LOCK= options are removed;
+// text inside string literals, quoted identifiers and comments is left untouched (issue #68).
+func TestStripAlgorithmLockClauses_QuoteAware(t *testing.T) {
+	tests := []struct {
+		name, in, want string
+	}{
+		{"comment literal kept", "ALTER TABLE t ADD COLUMN c INT COMMENT 'x, lock none'",
+			"ALTER TABLE t ADD COLUMN c INT COMMENT 'x, lock none'"},
+		{"double-quoted literal kept", `ALTER TABLE t ADD COLUMN c INT COMMENT "x, algorithm=inplace"`,
+			`ALTER TABLE t ADD COLUMN c INT COMMENT "x, algorithm=inplace"`},
+		{"doubled quote inside literal", "ALTER TABLE t ADD COLUMN c INT COMMENT 'it''s, lock none'",
+			"ALTER TABLE t ADD COLUMN c INT COMMENT 'it''s, lock none'"},
+		{"backslash-escaped quote inside literal", `ALTER TABLE t ADD COLUMN c INT COMMENT 'a\', lock none'`,
+			`ALTER TABLE t ADD COLUMN c INT COMMENT 'a\', lock none'`},
+		{"string default kept", "ALTER TABLE t ADD COLUMN c VARCHAR(20) DEFAULT 'x, LOCK=NONE'",
+			"ALTER TABLE t ADD COLUMN c VARCHAR(20) DEFAULT 'x, LOCK=NONE'"},
+		{"backtick identifier kept", "ALTER TABLE t ADD COLUMN `x, lock none` INT",
+			"ALTER TABLE t ADD COLUMN `x, lock none` INT"},
+		{"block comment kept", "ALTER TABLE t ADD COLUMN c INT /* , LOCK=NONE */",
+			"ALTER TABLE t ADD COLUMN c INT /* , LOCK=NONE */"},
+		{"real trailing clause after literal removed", "ALTER TABLE t ADD COLUMN c INT COMMENT 'x, lock none', ALGORITHM=INPLACE, LOCK=NONE",
+			"ALTER TABLE t ADD COLUMN c INT COMMENT 'x, lock none'"},
+		{"real leading clause removed, literal kept", "ALTER TABLE t LOCK=NONE, ADD COLUMN c INT COMMENT 'lock none, x'",
+			"ALTER TABLE t ADD COLUMN c INT COMMENT 'lock none, x'"},
+		{"lowercase with spaces removed", "ALTER TABLE t ADD COLUMN c INT, algorithm = instant",
+			"ALTER TABLE t ADD COLUMN c INT"},
+		{"no equals sign removed", "ALTER TABLE t ADD COLUMN c INT, LOCK NONE",
+			"ALTER TABLE t ADD COLUMN c INT"},
+		{"empty literal", "ALTER TABLE t ADD COLUMN c VARCHAR(5) DEFAULT '', LOCK=NONE",
+			"ALTER TABLE t ADD COLUMN c VARCHAR(5) DEFAULT ''"},
+		{"non-ASCII literal before a clause", "ALTER TABLE t ADD COLUMN c INT COMMENT 'año, lock none', LOCK=NONE",
+			"ALTER TABLE t ADD COLUMN c INT COMMENT 'año, lock none'"},
+		{"unterminated literal left alone", "ALTER TABLE t ADD COLUMN c INT COMMENT 'x, LOCK=NONE",
+			"ALTER TABLE t ADD COLUMN c INT COMMENT 'x, LOCK=NONE"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stripAlgorithmLockClauses(tt.in); got != tt.want {
+				t.Errorf("stripAlgorithmLockClauses(%q)\n got  %q\n want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+// End-to-end (issue #68): the suggested DDL and the gh-ost/pt-osc --alter spec keep the
+// user's comment text.
+func TestOptimizedDDLAndAlterSpec_KeepLiteralText(t *testing.T) {
+	sql := "ALTER TABLE test ADD COLUMN c INT COMMENT 'x, lock none'"
+	parsed, err := parser.Parse(sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := ddlInput(parsed.DDLOp, mysql.ServerVersion{Major: 8, Minor: 0, Patch: 35}, 1<<20, topology.Standalone)
+	input.Parsed = parsed
+	r := Analyze(input)
+	if want := "ALTER TABLE test ADD COLUMN c INT COMMENT 'x, lock none', ALGORITHM=INSTANT;"; r.OptimizedDDL != want {
+		t.Errorf("OptimizedDDL = %q, want %q", r.OptimizedDDL, want)
+	}
+	if got := extractAlterSpec(sql); got != "ADD COLUMN c INT COMMENT 'x, lock none'" {
+		t.Errorf("extractAlterSpec = %q", got)
+	}
+}

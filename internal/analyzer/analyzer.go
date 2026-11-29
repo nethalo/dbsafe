@@ -707,11 +707,87 @@ var (
 )
 
 // stripAlgorithmLockClauses removes explicit ALGORITHM=/LOCK= clauses from an ALTER TABLE
-// statement so canonical hints can be re-appended without duplication.
+// statement so canonical hints can be re-appended without duplication. Text inside string
+// literals, quoted identifiers and comments is never touched (issue #68: COMMENT
+// 'x, lock none' used to lose ", lock none").
 func stripAlgorithmLockClauses(sql string) string {
-	sql = reTrailingAlgoLock.ReplaceAllString(sql, "")
-	sql = reLeadingAlgoLock.ReplaceAllString(sql, "")
+	sql = removeUnquotedMatches(sql, reTrailingAlgoLock)
+	sql = removeUnquotedMatches(sql, reLeadingAlgoLock)
 	return strings.TrimSpace(sql)
+}
+
+// removeUnquotedMatches deletes every match of re that lies outside quotes and comments.
+// Matching runs on a masked copy of sql (same length, quoted/comment bytes replaced), and
+// the matched byte ranges are then cut from the original, so offsets stay aligned.
+func removeUnquotedMatches(sql string, re *regexp.Regexp) string {
+	locs := re.FindAllIndex(maskQuotedAndComments(sql), -1)
+	if len(locs) == 0 {
+		return sql
+	}
+	var b strings.Builder
+	prev := 0
+	for _, l := range locs {
+		b.WriteString(sql[prev:l[0]])
+		prev = l[1]
+	}
+	b.WriteString(sql[prev:])
+	return b.String()
+}
+
+// maskQuotedAndComments returns a byte copy of sql in which the contents of '...', "..."
+// and `...` (with MySQL's doubled-quote and backslash escapes), /* ... */ comments and
+// "-- " / "#" line comments are replaced by '_', which no ALGORITHM/LOCK regex can match.
+// An unterminated quote or comment masks the rest of the statement.
+func maskQuotedAndComments(sql string) []byte {
+	m := []byte(sql)
+	n := len(m)
+	maskTo := func(from, to int) {
+		for k := from; k < to && k < n; k++ {
+			m[k] = '_'
+		}
+	}
+	for i := 0; i < n; {
+		c := sql[i]
+		switch {
+		case c == '\'' || c == '"' || c == '`':
+			j := i + 1
+			for j < n {
+				if sql[j] == '\\' && c != '`' {
+					j += 2 // backslash escape (not for identifiers)
+					continue
+				}
+				if sql[j] == c {
+					if j+1 < n && sql[j+1] == c {
+						j += 2 // doubled quote stays inside
+						continue
+					}
+					break
+				}
+				j++
+			}
+			maskTo(i+1, j) // keep the delimiters, mask the contents
+			i = j + 1
+		case c == '/' && i+1 < n && sql[i+1] == '*':
+			end := strings.Index(sql[i+2:], "*/")
+			if end < 0 {
+				maskTo(i, n)
+				return m
+			}
+			maskTo(i, i+2+end+2)
+			i += 2 + end + 2
+		case c == '#' || (c == '-' && i+2 < n && sql[i+1] == '-' && (sql[i+2] == ' ' || sql[i+2] == '\t')):
+			end := strings.IndexByte(sql[i:], '\n')
+			if end < 0 {
+				maskTo(i, n)
+				return m
+			}
+			maskTo(i, i+end)
+			i += end
+		default:
+			i++
+		}
+	}
+	return m
 }
 
 // buildOptimizedDDL appends an ALGORITHM hint (plus LOCK for INPLACE) to an ALTER TABLE statement so the user
