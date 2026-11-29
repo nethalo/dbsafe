@@ -38,6 +38,11 @@ const ptOSCTriggerRationale = "gh-ost cannot operate on tables with existing tri
 	"during the shadow table population, causing data corruption or errors. " +
 	"pt-online-schema-change supports --preserve-triggers to safely migrate tables that have triggers."
 
+// ptOSCRenameColumnRationale explains why gh-ost cannot run an ALTER with RENAME COLUMN.
+const ptOSCRenameColumnRationale = "gh-ost only detects column renames written as CHANGE COLUMN old new <type>; " +
+	"with RENAME COLUMN it copies only the columns whose names match, so the renamed column would be " +
+	"left empty (NULL or its default) without an error. pt-online-schema-change handles RENAME COLUMN."
+
 // ptOSCForeignKeyRationale explains why gh-ost cannot be used on tables with foreign keys.
 const ptOSCForeignKeyRationale = "gh-ost cannot operate on tables that have foreign key constraints " +
 	"(either as a child or parent table). It creates a shadow table and performs an atomic rename at " +
@@ -245,6 +250,9 @@ func analyzeDDL(input Input, result *Result) {
 				))
 			}
 		}
+	}
+	if input.Parsed.DDLOp == parser.ChangeColumn && !strings.EqualFold(input.Parsed.OldColumnName, input.Parsed.NewColumnName) {
+		result.Classification = inboundFKBlocksInstantRename(result.Classification, input.Parsed.OldColumnName, input.Meta)
 	}
 
 	// For MODIFY COLUMN: apply sub-type classification overrides in priority order.
@@ -506,6 +514,10 @@ func analyzeDDL(input Input, result *Result) {
 		}
 	}
 
+	if input.Parsed.DDLOp == parser.RenameColumn {
+		result.Classification = refineRenameColumn(result.Classification, input.Parsed.OldColumnName, input.Meta, v)
+	}
+
 	// MODIFY/CHANGE ... FIRST/AFTER: moving a column is never INSTANT and always rebuilds
 	// (issue #65). Applied last among the column-change refinements so a cheaper type
 	// change (VARCHAR extension, ENUM append, rename) cannot hide the reorder.
@@ -655,6 +667,13 @@ func analyzeDDL(input Input, result *Result) {
 		result.MethodRationale = ptOSCTriggerRationale
 	}
 
+	// gh-ost does not recognize RENAME COLUMN and would silently leave the renamed column empty.
+	if result.Method == ExecGhost && hasSubOp(input.Parsed, parser.RenameColumn) {
+		result.Method = ExecPtOSC
+		result.AlternativeMethod = ""
+		result.MethodRationale = ptOSCRenameColumnRationale
+	}
+
 	// gh-ost cannot operate on tables with foreign key constraints (child or parent side).
 	// The atomic rename at cutover breaks FK relationships. Override to pt-osc.
 	if result.Method == ExecGhost && (len(input.Meta.ForeignKeys) > 0 || len(input.Meta.InboundForeignKeys) > 0) {
@@ -701,6 +720,16 @@ func analyzeDDL(input Input, result *Result) {
 
 	// Warn when an explicit ALGORITHM=/LOCK= request conflicts with what the operation supports.
 	checkRequestedAlgorithmLock(input.Parsed, natural, result)
+	if w := instantFKRenameBugWarning(input.Parsed, input.Meta); w != "" {
+		// "MySQL will reject this statement" would be wrong: the change is applied.
+		kept := result.Warnings[:0]
+		for _, old := range result.Warnings {
+			if !strings.HasPrefix(old, "Requested ALGORITHM=INSTANT is not supported") {
+				kept = append(kept, old)
+			}
+		}
+		result.Warnings = append(kept, w)
+	}
 
 	// Generate rollback SQL — not for a statement MySQL rejects: there is nothing to undo.
 	if result.Method != ExecRewrite {
@@ -1087,7 +1116,7 @@ func checkRequestedAlgorithmLock(parsed *parser.ParsedSQL, c DDLClassification, 
 			))
 		}
 		// A stricter lock than the operation needs is honored by MySQL: say it can be dropped.
-		if natural := lockCost(string(c.Lock)); c.Algorithm != AlgoInstant && natural >= 0 && req > natural && supported >= 0 && req <= supported {
+		if natural := lockCost(string(c.Lock)); c.Algorithm != AlgoInstant && result.Classification.Algorithm == c.Algorithm && natural >= 0 && req > natural && supported >= 0 && req <= supported {
 			result.Warnings = append(result.Warnings, fmt.Sprintf(
 				"Requested LOCK=%s blocks more than necessary: this operation supports LOCK=%s.",
 				strings.ToUpper(parsed.RequestedLock), c.Lock,
@@ -1312,6 +1341,9 @@ func classifySubOp(subOp parser.SubOperation, meta *mysql.TableMetadata, fkCheck
 				))
 			}
 		}
+		if !strings.EqualFold(subOp.OldColumnName, subOp.ColumnName) {
+			cls = inboundFKBlocksInstantRename(cls, subOp.OldColumnName, meta)
+		}
 
 	case parser.ModifyColumn:
 		if subOp.NewColumnType != "" && meta != nil {
@@ -1368,8 +1400,87 @@ func classifySubOp(subOp parser.SubOperation, meta *mysql.TableMetadata, fkCheck
 	if (subOp.Op == parser.ModifyColumn || subOp.Op == parser.ChangeColumn) && subOp.IsFirstAfter {
 		cls = applyColumnReorder(cls, subOp, meta)
 	}
+	if subOp.Op == parser.RenameColumn {
+		cls = refineRenameColumn(cls, subOp.OldColumnName, meta, v)
+	}
 
 	return cls, warnings
+}
+
+// refineRenameColumn adjusts the matrix verdict for RENAME COLUMN (issue #71): INSTANT from
+// 8.0.28 (the matrix range V8_0_Instant starts at 8.0.12), except for a column that another
+// table's FOREIGN KEY references, which MySQL renames INPLACE without a rebuild (ERROR 1846
+// for INSTANT). Verified on 8.0.28, 8.0.46 and 8.4.13.
+func refineRenameColumn(c DDLClassification, oldName string, meta *mysql.TableMetadata, v mysql.ServerVersion) DDLClassification {
+	if v.Major == 8 && v.Minor == 0 && v.EffectivePatch() == 28 {
+		c = DDLClassification{Algorithm: AlgoInstant, Lock: LockNone, Notes: "INSTANT, metadata-only."}
+	}
+	return inboundFKBlocksInstantRename(c, oldName, meta)
+}
+
+// instantFKRenameBugWarning flags a MySQL bug (8.0.28, 8.0.46 and 8.4.13): with
+// ALGORITHM=INSTANT, renaming (RENAME COLUMN or CHANGE COLUMN) a column that another table's
+// FOREIGN KEY references together with an ADD COLUMN fails with a bogus ERROR 1146 "Table
+// ... doesn't exist" but leaves the rename and the new column applied. A plain rejection
+// (ERROR 1846) would change nothing, so the usual "MySQL will reject" warning is misleading.
+func instantFKRenameBugWarning(p *parser.ParsedSQL, meta *mysql.TableMetadata) string {
+	if !strings.EqualFold(p.RequestedAlgorithm, "instant") || meta == nil || len(p.SubOperations) < 2 {
+		return ""
+	}
+	hasAdd, renamed := false, ""
+	for _, s := range p.SubOperations {
+		switch {
+		case s.Op == parser.AddColumn:
+			hasAdd = true
+		case s.Op == parser.RenameColumn || (s.Op == parser.ChangeColumn && !strings.EqualFold(s.OldColumnName, s.ColumnName)):
+			if inboundFKBlocksInstantRename(DDLClassification{Algorithm: AlgoInstant}, s.OldColumnName, meta).Algorithm != AlgoInstant {
+				renamed = s.OldColumnName
+			}
+		}
+	}
+	if !hasAdd || renamed == "" {
+		return ""
+	}
+	return fmt.Sprintf("MySQL bug: with ALGORITHM=INSTANT this statement fails with a misleading ERROR 1146 (\"table doesn't exist\") but still renames '%s' and adds the column. Remove ALGORITHM=INSTANT; if it already ran, check SHOW CREATE TABLE before retrying.", renamed)
+}
+
+// hasSubOp reports whether the statement (single or compound) contains an operation op.
+func hasSubOp(p *parser.ParsedSQL, op parser.DDLOperation) bool {
+	if p.DDLOp == op {
+		return true
+	}
+	for _, s := range p.SubOperations {
+		if s.Op == op {
+			return true
+		}
+	}
+	return false
+}
+
+// quoteIdent backtick-quotes a MySQL identifier, doubling embedded backticks, so a name
+// taken from the user's statement cannot break out of the generated SQL.
+func quoteIdent(name string) string {
+	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
+}
+
+// inboundFKBlocksInstantRename lowers an INSTANT rename (RENAME COLUMN, or CHANGE COLUMN with
+// a new name) of a column that another table's FOREIGN KEY references to INPLACE without a
+// rebuild: MySQL rejects INSTANT with ERROR 1846 "Columns participating in a foreign key are
+// renamed". Verified on 8.0.28, 8.0.46 and 8.4.13. Inbound keys from tables the user cannot
+// see are not in the metadata, so they cannot be detected.
+func inboundFKBlocksInstantRename(c DDLClassification, oldName string, meta *mysql.TableMetadata) DDLClassification {
+	if c.Algorithm != AlgoInstant || meta == nil {
+		return c
+	}
+	for _, fk := range meta.InboundForeignKeys {
+		for _, col := range fk.ReferencedCols {
+			if strings.EqualFold(col, oldName) {
+				return DDLClassification{Algorithm: AlgoInplace, Lock: LockNone,
+					Notes: fmt.Sprintf("Column is referenced by FOREIGN KEY %s on %s: INSTANT is not supported; INPLACE, metadata-only.", fk.Name, fk.ChildTable)}
+			}
+		}
+	}
+	return c
 }
 
 // applyColumnReorder returns the classification for a MODIFY/CHANGE that moves a column
@@ -1905,9 +2016,9 @@ func validateColumnOperation(input Input, result *Result) {
 	p := input.Parsed
 
 	// Helper to check if column exists
-	columnExists := func(colName string) bool {
+	columnExists := func(colName string) bool { // MySQL column names are case-insensitive
 		for _, col := range input.Meta.Columns {
-			if col.Name == colName {
+			if strings.EqualFold(col.Name, colName) {
 				return true
 			}
 		}
@@ -1947,9 +2058,21 @@ func validateColumnOperation(input Input, result *Result) {
 		}
 
 		// Only warn about new name if it's different from old name and already exists
-		if p.OldColumnName != p.NewColumnName && newExists {
+		if !strings.EqualFold(p.OldColumnName, p.NewColumnName) && newExists {
 			result.Warnings = append(result.Warnings,
 				fmt.Sprintf("Target column name '%s' already exists! This CHANGE COLUMN operation will fail.", p.NewColumnName))
+			result.Risk = RiskDangerous
+		}
+
+	case parser.RenameColumn:
+		if !columnExists(p.OldColumnName) {
+			result.Warnings = append(result.Warnings,
+				fmt.Sprintf("Source column '%s' does not exist! This RENAME COLUMN operation will fail.", p.OldColumnName))
+			result.Risk = RiskDangerous
+		}
+		if !strings.EqualFold(p.OldColumnName, p.NewColumnName) && columnExists(p.NewColumnName) {
+			result.Warnings = append(result.Warnings,
+				fmt.Sprintf("Target column name '%s' already exists! This RENAME COLUMN operation will fail.", p.NewColumnName))
 			result.Risk = RiskDangerous
 		}
 	}
@@ -2150,9 +2273,17 @@ func generateDDLRollback(input Input, result *Result) {
 			result.RollbackNotes = "Reverse the RENAME TABLE with the original and new names swapped."
 		}
 
+	case parser.RenameColumn:
+		if p.OldColumnName != "" && p.NewColumnName != "" {
+			result.RollbackSQL = fmt.Sprintf("ALTER TABLE %s RENAME COLUMN %s TO %s;", tbl, quoteIdent(p.NewColumnName), quoteIdent(p.OldColumnName))
+			result.RollbackNotes = "RENAME COLUMN is a metadata-only operation."
+		} else {
+			result.RollbackNotes = "Reverse the RENAME COLUMN with the original and new names swapped."
+		}
+
 	case parser.RenameIndex:
 		if p.IndexName != "" && p.NewIndexName != "" {
-			result.RollbackSQL = fmt.Sprintf("ALTER TABLE %s RENAME INDEX `%s` TO `%s`;", tbl, p.NewIndexName, p.IndexName)
+			result.RollbackSQL = fmt.Sprintf("ALTER TABLE %s RENAME INDEX %s TO %s;", tbl, quoteIdent(p.NewIndexName), quoteIdent(p.IndexName))
 			result.RollbackNotes = "RENAME INDEX is a metadata-only operation. Instant."
 		} else {
 			result.RollbackNotes = "Reverse the RENAME INDEX with the original and new names swapped."
