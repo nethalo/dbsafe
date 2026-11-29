@@ -1367,23 +1367,38 @@ func aggregateMultipleOps(subOps []parser.SubOperation, meta *mysql.TableMetadat
 
 	// INSTANT only applies when every operation supports it (issue #63). When the statement
 	// runs INPLACE, an INSTANT ADD/DROP of a regular column falls back to INPLACE with a table
-	// rebuild; other INSTANT operations (defaults, renames, ENUM append, virtual columns) do
-	// not rebuild. Verified on 8.0.28, 8.0.29, 8.0.46 and 8.4.13.
-	if combined.Algorithm == AlgoInplace {
+	// rebuild; other INSTANT operations (defaults, renames, ENUM append, virtual columns) run
+	// INPLACE without a rebuild. Verified on 8.0.28, 8.0.29, 8.0.46 and 8.4.13.
+	// COPY always builds a new table: under COPY an INSTANT sub-operation is shown as COPY +
+	// rebuild. Non-INSTANT sub-operations keep their own verdict, so the breakdown still
+	// shows which operation forces the algorithm.
+	switch combined.Algorithm {
+	case AlgoInplace:
 		for i := range subOpResults {
 			c := &subOpResults[i].Classification
-			if c.Algorithm == AlgoInstant && instantFallbackRebuilds(subOps[i], meta) {
-				c.Algorithm = AlgoInplace
+			if c.Algorithm != AlgoInstant {
+				continue
+			}
+			c.Algorithm = AlgoInplace
+			if instantFallbackRebuilds(subOps[i], meta) {
 				c.RebuildsTable = true
 				c.Notes = "Combined with a non-INSTANT operation: INPLACE with a table rebuild."
 				combined.RebuildsTable = true
+			} else {
+				c.Notes = "Combined with a non-INSTANT operation: INPLACE, no table rebuild."
 			}
 		}
-	}
-
-	// COPY always builds a new table, whatever each sub-operation reported.
-	if combined.Algorithm == AlgoCopy {
+	case AlgoCopy:
 		combined.RebuildsTable = true
+		for i := range subOpResults {
+			c := &subOpResults[i].Classification
+			if c.Algorithm == AlgoInstant {
+				c.Algorithm = AlgoCopy
+				c.Lock = combined.Lock
+				c.RebuildsTable = true
+				c.Notes = "Combined with an operation that requires COPY: the whole table is copied."
+			}
+		}
 	}
 
 	combined.Notes = "Combined algorithm and lock derived from the most restrictive sub-operation."
@@ -1396,7 +1411,7 @@ func aggregateMultipleOps(subOps []parser.SubOperation, meta *mysql.TableMetadat
 func instantFallbackRebuilds(subOp parser.SubOperation, meta *mysql.TableMetadata) bool {
 	switch subOp.Op {
 	case parser.AddColumn:
-		return !subOp.IsGeneratedColumn
+		return !subOp.OnlyGeneratedColumns
 	case parser.DropColumn:
 		if col := findColumnInfo(meta, subOp.ColumnName); col != nil {
 			return !col.IsVirtualGenerated

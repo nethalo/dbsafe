@@ -25,6 +25,7 @@ func TestIntegration_CompoundRebuild_MatchesServer(t *testing.T) {
 		{"ADD COLUMN n INT, ADD INDEX ix_age (age)", true},
 		{"ADD COLUMN n INT, ADD COLUMN m INT, ADD INDEX ix_age (age)", true},
 		{"ADD COLUMN n INT, DROP INDEX idx_email", true},
+		{"ADD COLUMN n INT, RENAME INDEX idx_email TO idx_e", true},
 		{"DROP COLUMN age, ADD INDEX ix_name (name)", true},
 		{"ADD COLUMN v2 INT AS (age * 2) VIRTUAL, ADD INDEX ix_name (name)", false},
 		{"ALTER COLUMN age SET DEFAULT 5, ADD INDEX ix_name (name)", false},

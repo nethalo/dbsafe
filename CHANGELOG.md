@@ -10,7 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and 
 
 ### Fixed
 - The suggested DDL and the gh-ost / pt-osc `--alter` spec could silently change the user's own text: removing `ALGORITHM=`/`LOCK=` options also matched inside string literals, so `COMMENT 'x, lock none'` became `COMMENT 'x'`. Quotes, quoted identifiers and comments are now left untouched (#68)
-- A compound `ALTER` that mixes an INSTANT `ADD COLUMN` / `DROP COLUMN` with an operation that cannot run INSTANT (e.g. `ADD INDEX`, `DROP INDEX`) was reported without a table rebuild. The statement runs INPLACE and those column changes rebuild the table; dbsafe now says so (also in the per-sub-operation list). Virtual generated columns, defaults, renames and ENUM appends still do not rebuild. Verified on MySQL 8.0.28, 8.0.29, 8.0.46 and 8.4.13 (#63)
+- A compound `ALTER` that mixes an INSTANT `ADD COLUMN` / `DROP COLUMN` with an operation that cannot run INSTANT (e.g. `ADD INDEX`, `DROP INDEX`) was reported without a table rebuild. The statement runs INPLACE and those column changes rebuild the table; dbsafe now says so, including `ADD COLUMN (a ..., b ...)` lists where a regular column is not the first. The per-sub-operation list no longer shows INSTANT inside an INPLACE or COPY statement. Virtual generated columns, defaults, renames and ENUM appends still do not rebuild. Verified on MySQL 8.0.28, 8.0.29, 8.0.46 and 8.4.13 (#63)
 
 ## [0.6.6] - 2026-11-29
 

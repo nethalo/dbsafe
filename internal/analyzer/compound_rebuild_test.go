@@ -42,11 +42,16 @@ func TestCompoundInstantFallback_Rebuild(t *testing.T) {
 		{"ALTER TABLE test ADD COLUMN n INT, DROP INDEX idx_x", AlgoInplace, true},
 		{"ALTER TABLE test DROP COLUMN existing_col, ADD INDEX ix2 (id)", AlgoInplace, true},
 		{"ALTER TABLE test ADD COLUMN n INT, ALTER COLUMN existing_col SET DEFAULT 'x', ADD INDEX ix2 (id)", AlgoInplace, true},
+		{"ALTER TABLE test ADD COLUMN n INT, RENAME INDEX idx_x TO idx_y", AlgoInplace, true},
+		// One ADD COLUMN (...) with several columns: a regular column anywhere in the list
+		// rebuilds. (MySQL actually needs COPY when virtual and regular columns are mixed
+		// with another action; that algorithm gap is #73.)
+		{"ALTER TABLE test ADD COLUMN (v INT AS (id*2) VIRTUAL, n INT), ADD INDEX ix2 (id)", AlgoInplace, true},
+		{"ALTER TABLE test ADD COLUMN (n INT, v INT AS (id*2) VIRTUAL), ADD INDEX ix2 (id)", AlgoInplace, true},
+		{"alter table test add column (`v` int as (id*2) virtual, `v3` int as (id*3) virtual), add index ix2 (id)", AlgoInplace, false},
 		// INSTANT operations that do not rebuild when they fall back to INPLACE.
 		{"ALTER TABLE test ADD COLUMN v INT AS (id*2) VIRTUAL, ADD INDEX ix2 (id)", AlgoInplace, false},
 		{"ALTER TABLE test DROP COLUMN g, ADD INDEX ix2 (id)", AlgoInplace, false},
-		// Alone on 8.0.28 (where DROP COLUMN is not INSTANT) a virtual drop does not rebuild.
-		{"ALTER TABLE test DROP COLUMN g", AlgoInstant, false},
 		{"ALTER TABLE test ALTER COLUMN existing_col SET DEFAULT 'x', ADD INDEX ix2 (id)", AlgoInplace, false},
 		// All INSTANT: stays INSTANT, no rebuild.
 		{"ALTER TABLE test ADD COLUMN n INT, ADD COLUMN m INT", AlgoInstant, false},
@@ -77,8 +82,8 @@ func TestCompoundInstantFallback_SubOpResults(t *testing.T) {
 	}
 }
 
-// A COPY statement always rebuilds, even when the sub-operation that forces COPY did not
-// mark a rebuild (ADD FOREIGN KEY with foreign_key_checks=ON).
+// A COPY statement always rebuilds (ADD FOREIGN KEY with foreign_key_checks=ON used to
+// report no rebuild).
 func TestCompound_CopyAlwaysRebuilds(t *testing.T) {
 	for _, sql := range []string{
 		"ALTER TABLE test ADD CONSTRAINT fk1 FOREIGN KEY (id) REFERENCES p(id)",
@@ -114,5 +119,56 @@ func TestDropVirtualColumn_NoRebuildOn8028(t *testing.T) {
 	r := Analyze(compoundInput(t, "ALTER TABLE test DROP COLUMN existing_col", v8_0_28))
 	if !r.Classification.RebuildsTable {
 		t.Error("regular DROP COLUMN on 8.0.28: RebuildsTable = false, want true")
+	}
+}
+
+// The "Sub-ops" breakdown must not contradict the combined verdict: when the statement is
+// not INSTANT no sub-operation is shown as INSTANT; under COPY an INSTANT sub-operation is
+// shown as COPY + rebuild.
+func TestCompound_SubOpsMatchCombined(t *testing.T) {
+	for _, sql := range []string{
+		"ALTER TABLE test ADD COLUMN n INT, ADD INDEX ix2 (id)",
+		"ALTER TABLE test ALTER COLUMN existing_col SET DEFAULT 'x', ADD INDEX ix2 (id)",
+		"ALTER TABLE test ADD COLUMN v INT AS (id*2) VIRTUAL, DROP INDEX idx_x",
+		"ALTER TABLE test ADD COLUMN n INT, ADD CONSTRAINT fk1 FOREIGN KEY (id) REFERENCES p(id)",
+		"ALTER TABLE test ADD COLUMN x INT, ADD COLUMN j JSON DEFAULT (JSON_OBJECT())",
+		"ALTER TABLE test ALTER COLUMN existing_col SET DEFAULT 'x', ADD COLUMN j JSON DEFAULT (JSON_OBJECT())",
+	} {
+		for _, v := range []mysql.ServerVersion{v8_0_28, v8_0_35, v8_4_0} {
+			t.Run(v.String()+"/"+sql, func(t *testing.T) {
+				r := Analyze(compoundInput(t, sql, v))
+				combined := r.Classification
+				if combined.Algorithm == AlgoInstant {
+					t.Fatalf("combined is INSTANT; this case must not be")
+				}
+				for i, sr := range r.SubOpResults {
+					if c := sr.Classification; c.Algorithm == AlgoInstant {
+						t.Errorf("sub-op %d (%s) shown as INSTANT inside a %s statement", i, sr.Op, combined.Algorithm)
+					}
+				}
+			})
+		}
+	}
+	// Under COPY, the INSTANT ADD COLUMN is shown as COPY + rebuild; the sub-operation that
+	// forces COPY keeps its own verdict.
+	for _, sql := range []string{
+		"ALTER TABLE test ADD COLUMN n INT, ADD CONSTRAINT fk1 FOREIGN KEY (id) REFERENCES p(id)",
+		"ALTER TABLE test ADD COLUMN x INT, ADD COLUMN j JSON DEFAULT (JSON_OBJECT())",
+	} {
+		r := Analyze(compoundInput(t, sql, v8_0_35))
+		if c := r.SubOpResults[0].Classification; c.Algorithm != AlgoCopy || !c.RebuildsTable || c.Lock != r.Classification.Lock {
+			t.Errorf("%s: ADD COLUMN sub-op = %s/%s/rebuild=%v, want COPY/%s/rebuild=true", sql, c.Algorithm, c.Lock, c.RebuildsTable, r.Classification.Lock)
+		}
+		if c := r.SubOpResults[1].Classification; c.Algorithm != AlgoCopy {
+			t.Errorf("%s: forcing sub-op = %s, want COPY", sql, c.Algorithm)
+		}
+	}
+	// A non-rebuilding INSTANT op lowered to INPLACE keeps RebuildsTable=false.
+	r := Analyze(compoundInput(t, "ALTER TABLE test ALTER COLUMN existing_col SET DEFAULT 'x', ADD INDEX ix2 (id)", v8_0_35))
+	if c := r.SubOpResults[0].Classification; c.Algorithm != AlgoInplace || c.RebuildsTable || c.Lock != LockNone {
+		t.Errorf("SET DEFAULT sub-op = %s/%s/rebuild=%v, want INPLACE/NONE/rebuild=false", c.Algorithm, c.Lock, c.RebuildsTable)
+	}
+	if r.Classification.RebuildsTable {
+		t.Errorf("combined rebuild = true, want false")
 	}
 }
