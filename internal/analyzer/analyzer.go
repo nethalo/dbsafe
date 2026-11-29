@@ -506,6 +506,10 @@ func analyzeDDL(input Input, result *Result) {
 		}
 	}
 
+	if input.Parsed.DDLOp == parser.RenameColumn {
+		result.Classification = refineRenameColumn(result.Classification, input.Parsed.OldColumnName, input.Meta, v)
+	}
+
 	// MODIFY/CHANGE ... FIRST/AFTER: moving a column is never INSTANT and always rebuilds
 	// (issue #65). Applied last among the column-change refinements so a cheaper type
 	// change (VARCHAR extension, ENUM append, rename) cannot hide the reorder.
@@ -1236,8 +1240,32 @@ func classifySubOp(subOp parser.SubOperation, meta *mysql.TableMetadata, fkCheck
 	if (subOp.Op == parser.ModifyColumn || subOp.Op == parser.ChangeColumn) && subOp.IsFirstAfter {
 		cls = applyColumnReorder(cls, subOp, meta)
 	}
+	if subOp.Op == parser.RenameColumn {
+		cls = refineRenameColumn(cls, subOp.OldColumnName, meta, v)
+	}
 
 	return cls, warnings
+}
+
+// refineRenameColumn adjusts the matrix verdict for RENAME COLUMN (issue #71): INSTANT from
+// 8.0.28 (the matrix range V8_0_Instant starts at 8.0.12), except for a column that another
+// table's FOREIGN KEY references, which MySQL renames INPLACE without a rebuild (ERROR 1846
+// for INSTANT). Verified on 8.0.28, 8.0.46 and 8.4.13.
+func refineRenameColumn(c DDLClassification, oldName string, meta *mysql.TableMetadata, v mysql.ServerVersion) DDLClassification {
+	if v.Major == 8 && v.Minor == 0 && v.EffectivePatch() == 28 {
+		c = DDLClassification{Algorithm: AlgoInstant, Lock: LockNone, Notes: "INSTANT, metadata-only."}
+	}
+	if c.Algorithm == AlgoInstant && meta != nil {
+		for _, fk := range meta.InboundForeignKeys {
+			for _, col := range fk.ReferencedCols {
+				if strings.EqualFold(col, oldName) {
+					return DDLClassification{Algorithm: AlgoInplace, Lock: LockNone,
+						Notes: fmt.Sprintf("Column is referenced by FOREIGN KEY %s on %s: INSTANT is not supported; INPLACE, metadata-only.", fk.Name, fk.ChildTable)}
+				}
+			}
+		}
+	}
+	return c
 }
 
 // applyColumnReorder returns the classification for a MODIFY/CHANGE that moves a column
@@ -1773,9 +1801,9 @@ func validateColumnOperation(input Input, result *Result) {
 	p := input.Parsed
 
 	// Helper to check if column exists
-	columnExists := func(colName string) bool {
+	columnExists := func(colName string) bool { // MySQL column names are case-insensitive
 		for _, col := range input.Meta.Columns {
-			if col.Name == colName {
+			if strings.EqualFold(col.Name, colName) {
 				return true
 			}
 		}
@@ -1818,6 +1846,18 @@ func validateColumnOperation(input Input, result *Result) {
 		if p.OldColumnName != p.NewColumnName && newExists {
 			result.Warnings = append(result.Warnings,
 				fmt.Sprintf("Target column name '%s' already exists! This CHANGE COLUMN operation will fail.", p.NewColumnName))
+			result.Risk = RiskDangerous
+		}
+
+	case parser.RenameColumn:
+		if !columnExists(p.OldColumnName) {
+			result.Warnings = append(result.Warnings,
+				fmt.Sprintf("Source column '%s' does not exist! This RENAME COLUMN operation will fail.", p.OldColumnName))
+			result.Risk = RiskDangerous
+		}
+		if !strings.EqualFold(p.OldColumnName, p.NewColumnName) && columnExists(p.NewColumnName) {
+			result.Warnings = append(result.Warnings,
+				fmt.Sprintf("Target column name '%s' already exists! This RENAME COLUMN operation will fail.", p.NewColumnName))
 			result.Risk = RiskDangerous
 		}
 	}
@@ -2016,6 +2056,14 @@ func generateDDLRollback(input Input, result *Result) {
 			result.RollbackNotes = "RENAME TABLE is a metadata-only operation. Instant."
 		} else {
 			result.RollbackNotes = "Reverse the RENAME TABLE with the original and new names swapped."
+		}
+
+	case parser.RenameColumn:
+		if p.OldColumnName != "" && p.NewColumnName != "" {
+			result.RollbackSQL = fmt.Sprintf("ALTER TABLE %s RENAME COLUMN `%s` TO `%s`;", tbl, p.NewColumnName, p.OldColumnName)
+			result.RollbackNotes = "RENAME COLUMN is a metadata-only operation."
+		} else {
+			result.RollbackNotes = "Reverse the RENAME COLUMN with the original and new names swapped."
 		}
 
 	case parser.RenameIndex:
