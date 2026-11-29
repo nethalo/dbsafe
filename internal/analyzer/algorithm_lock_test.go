@@ -100,6 +100,33 @@ func TestBuildOptimizedDDL_LockClauseByAlgorithm(t *testing.T) {
 	}
 }
 
+// Hints must not be appended inside a trailing line comment, and a ';' that belongs to a
+// literal or comment must survive (review of #68).
+func TestBuildOptimizedDDL_TrailingCommentsAndSemicolons(t *testing.T) {
+	instant := DDLClassification{Algorithm: AlgoInstant, Lock: LockNone}
+	tests := []struct{ name, in, want string }{
+		{"trailing -- comment", "ALTER TABLE t ADD COLUMN c INT, LOCK=NONE -- why",
+			"ALTER TABLE t ADD COLUMN c INT -- why\n, ALGORITHM=INSTANT;"},
+		{"trailing # comment", "ALTER TABLE t ADD COLUMN c INT # why",
+			"ALTER TABLE t ADD COLUMN c INT # why\n, ALGORITHM=INSTANT;"},
+		{"semicolon inside trailing comment kept", "ALTER TABLE t ADD COLUMN c INT -- note;",
+			"ALTER TABLE t ADD COLUMN c INT -- note;\n, ALGORITHM=INSTANT;"},
+		{"semicolon inside literal kept", "ALTER TABLE t ADD COLUMN c INT COMMENT 'a;' ;",
+			"ALTER TABLE t ADD COLUMN c INT COMMENT 'a;', ALGORITHM=INSTANT;"},
+		{"several terminators", "ALTER TABLE t ADD COLUMN c INT;; ",
+			"ALTER TABLE t ADD COLUMN c INT, ALGORITHM=INSTANT;"},
+		{"block comment at the end is fine on the same line", "ALTER TABLE t ADD COLUMN c INT /* x */",
+			"ALTER TABLE t ADD COLUMN c INT /* x */, ALGORITHM=INSTANT;"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := buildOptimizedDDL(tt.in, instant); got != tt.want {
+				t.Errorf("buildOptimizedDDL(%q)\n got  %q\n want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestCheckRequestedAlgorithmLock(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -287,6 +314,24 @@ func TestStripAlgorithmLockClauses_QuoteAware(t *testing.T) {
 			"ALTER TABLE t ADD COLUMN c INT COMMENT 'año, lock none'"},
 		{"unterminated literal left alone", "ALTER TABLE t ADD COLUMN c INT COMMENT 'x, LOCK=NONE",
 			"ALTER TABLE t ADD COLUMN c INT COMMENT 'x, LOCK=NONE"},
+		{"block comment glued after clause", "ALTER TABLE t ADD COLUMN c INT, LOCK=NONE/* online */",
+			"ALTER TABLE t ADD COLUMN c INT/* online */"},
+		{"block comment glued before leading clause", "ALTER TABLE t /*x*/LOCK=NONE, ADD COLUMN c INT",
+			"ALTER TABLE t /*x*/ADD COLUMN c INT"},
+		{"hash comment glued after clause", "ALTER TABLE t ADD COLUMN c INT, LOCK=NONE#x",
+			"ALTER TABLE t ADD COLUMN c INT#x"},
+		{"versioned comment content is code", "ALTER TABLE t ADD COLUMN c INT /*!80013 , LOCK=NONE */",
+			"ALTER TABLE t ADD COLUMN c INT /*!80013  */"},
+		{"literal inside versioned comment kept", "ALTER TABLE t ADD COLUMN c INT /*!80013 COMMENT 'x, lock none' */",
+			"ALTER TABLE t ADD COLUMN c INT /*!80013 COMMENT 'x, lock none' */"},
+		{"block comment between comma and clause", "ALTER TABLE t ADD COLUMN c INT, /* online */ LOCK=NONE",
+			"ALTER TABLE t ADD COLUMN c INT"},
+		{"line comment between comma and clause", "ALTER TABLE t ADD COLUMN c INT, -- x\n LOCK=NONE",
+			"ALTER TABLE t ADD COLUMN c INT"},
+		{"clause text inside a line comment kept", "ALTER TABLE t ADD COLUMN c INT -- , LOCK=NONE",
+			"ALTER TABLE t ADD COLUMN c INT -- , LOCK=NONE"},
+		{"optimizer-hint style comment kept", "ALTER TABLE t ADD COLUMN c INT /*+ , LOCK=NONE */",
+			"ALTER TABLE t ADD COLUMN c INT /*+ , LOCK=NONE */"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
