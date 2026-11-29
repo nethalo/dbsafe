@@ -520,6 +520,19 @@ func analyzeDDL(input Input, result *Result) {
 		}, input.Meta)
 	}
 
+	// VIRTUAL generated columns force COPY in some INPLACE statements (issue #73).
+	if cls, warn := applyVirtualColumnRules(result.Classification, input.Parsed.SubOperations, input.Meta, v); warn != "" {
+		result.Classification = cls
+		result.Warnings = append(result.Warnings, warn)
+		for i := range result.SubOpResults {
+			c := &result.SubOpResults[i].Classification
+			if c.Algorithm == AlgoInstant {
+				c.Algorithm, c.Lock, c.RebuildsTable = AlgoCopy, cls.Lock, true
+				c.Notes = "Combined with a VIRTUAL column change that forces COPY: the whole table is copied."
+			}
+		}
+	}
+
 	// ADD COLUMN ... DEFAULT (UUID()) and similar: MySQL rejects the statement outright
 	// (issue #60). Flag it before risk/method are derived so DANGEROUS is preserved.
 	unsafeFn := firstUnsafeDefaultFunc(input.Parsed.SubOperations)
@@ -1356,6 +1369,79 @@ func normalizeColumnType(t string) string {
 		b.WriteRune(r)
 	}
 	return b.String()
+}
+
+// applyVirtualColumnRules returns COPY (and a warning) when VIRTUAL generated columns make an
+// INPLACE statement impossible (issue #73). Verified on MySQL 8.0.28, 8.0.46 and 8.4.13:
+//   - rule B (every version): ADD/DROP of a VIRTUAL column combined with anything other than
+//     another virtual ADD/DROP, a non-unique ADD INDEX or a DROP INDEX: ERROR 1846 for
+//     INPLACE ("INPLACE ADD or DROP of virtual columns cannot be combined with other ALTER
+//     TABLE actions"), runs COPY;
+//   - rule A (8.0 only): the table already has a VIRTUAL column and the statement drops a
+//     regular column or adds one with FIRST/AFTER: ERROR 1846 for INPLACE, runs COPY.
+//
+// An INSTANT statement is not affected (every operation INSTANT is accepted), nor one that
+// is already COPY. Returns c and "" when no rule applies.
+func applyVirtualColumnRules(c DDLClassification, subOps []parser.SubOperation, meta *mysql.TableMetadata, v mysql.ServerVersion) (DDLClassification, string) {
+	if c.Algorithm != AlgoInplace || len(subOps) == 0 {
+		return c, ""
+	}
+	isVirtualOp := func(s parser.SubOperation) bool {
+		switch s.Op {
+		case parser.AddColumn:
+			return s.HasVirtualColumn
+		case parser.DropColumn:
+			col := findColumnInfo(meta, s.ColumnName)
+			return col != nil && col.IsVirtualGenerated
+		}
+		return false
+	}
+	copyCls := DDLClassification{Algorithm: AlgoCopy, Lock: LockShared, RebuildsTable: true}
+
+	hasVirtualOp, other := false, ""
+	for _, s := range subOps {
+		switch {
+		case isVirtualOp(s):
+			hasVirtualOp = true
+			if s.Op == parser.AddColumn && !s.OnlyGeneratedColumns {
+				other = "an ADD COLUMN of a regular column"
+			}
+		case s.Op == parser.AddIndex && !s.IsUniqueIndex, s.Op == parser.DropIndex:
+		default:
+			if other == "" {
+				other = string(s.Op)
+			}
+		}
+	}
+	if hasVirtualOp && other != "" {
+		copyCls.Notes = "ADD/DROP of a VIRTUAL column combined with another change: COPY (INPLACE is rejected)."
+		return copyCls, fmt.Sprintf("Adding or dropping a VIRTUAL generated column together with %s cannot run INPLACE (MySQL ERROR 1846); the table is copied with writes blocked. Run the VIRTUAL column change as a separate ALTER to keep the other change online.", other)
+	}
+
+	if v.Major == 8 && v.Minor == 0 && tableHasVirtualColumn(meta) {
+		for _, s := range subOps {
+			regularDrop := s.Op == parser.DropColumn && !isVirtualOp(s)
+			positionalAdd := s.Op == parser.AddColumn && s.IsFirstAfter
+			if regularDrop || positionalAdd {
+				copyCls.Notes = "MySQL 8.0 table with a VIRTUAL column: this change cannot run INPLACE; COPY."
+				return copyCls, "MySQL 8.0: on a table with a VIRTUAL generated column, dropping a column or adding one with FIRST/AFTER cannot run INPLACE (ERROR 1846); the table is copied with writes blocked. MySQL 8.4 runs it INPLACE."
+			}
+		}
+	}
+	return c, ""
+}
+
+// tableHasVirtualColumn reports whether the table metadata has a VIRTUAL generated column.
+func tableHasVirtualColumn(meta *mysql.TableMetadata) bool {
+	if meta == nil {
+		return false
+	}
+	for _, col := range meta.Columns {
+		if col.IsVirtualGenerated {
+			return true
+		}
+	}
+	return false
 }
 
 // firstUnsafeDefaultFunc returns the first nondeterministic default function recorded by

@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+- VIRTUAL generated columns: an `ALTER` that adds or drops a VIRTUAL column together with another change (other than a non-unique `ADD INDEX` / `DROP INDEX` or another virtual column), and — on MySQL 8.0 — dropping a column or adding one with `FIRST`/`AFTER` on a table that has a VIRTUAL column, cannot run INPLACE (ERROR 1846) and copy the table with writes blocked. dbsafe reported INPLACE with `LOCK=NONE`; it now reports COPY and explains why. Verified on MySQL 8.0.28, 8.0.46 and 8.4.13 (#73)
+
 ## [0.6.7] - 2026-11-29
 
 ### Fixed
