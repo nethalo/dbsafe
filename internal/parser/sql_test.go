@@ -1656,3 +1656,93 @@ func TestParse_AlgorithmLockClauses(t *testing.T) {
 		})
 	}
 }
+
+// TestParse_AddColumnDefaultExpr verifies HasDefaultExpr detection (issue #59).
+// MySQL treats any parenthesized DEFAULT (...) — even a literal like (1) — as an
+// expression default, which forces ALGORITHM=COPY for ADD COLUMN. Unparenthesized
+// literals, NULL, CURRENT_TIMESTAMP and NOW() stay INSTANT. Expectations below
+// were verified against MySQL 8.0.28, 8.0.46 and 8.4.13.
+func TestParse_AddColumnDefaultExpr(t *testing.T) {
+	tests := []struct {
+		name string
+		sql  string
+		want bool
+	}{
+		{"user report, lowercase, qualified", "Alter table db.table add column test json default (json_object());", true},
+		{"function expression", "ALTER TABLE t ADD COLUMN j JSON DEFAULT (JSON_OBJECT())", true},
+		{"parenthesized string literal", "ALTER TABLE t ADD COLUMN c VARCHAR(32) DEFAULT ('{}')", true},
+		{"parenthesized numeric literal", "ALTER TABLE t ADD COLUMN n INT DEFAULT (1)", true},
+		{"parenthesized empty blob", "ALTER TABLE t ADD COLUMN b BLOB DEFAULT ('')", true},
+		{"CURRENT_DATE expression", "ALTER TABLE t ADD COLUMN d DATE DEFAULT (CURRENT_DATE)", true},
+		{"NOT NULL with expression", "ALTER TABLE t ADD COLUMN j JSON NOT NULL DEFAULT (JSON_ARRAY())", true},
+		{"FIRST position", "ALTER TABLE t ADD COLUMN j JSON DEFAULT (JSON_OBJECT()) FIRST", true},
+		{"backquoted and multiline", "ALTER TABLE `db`.`t`\n  ADD COLUMN `j` JSON\n  DEFAULT   (  JSON_OBJECT( ) )", true},
+		{"trailing ALGORITHM clause", "ALTER TABLE t ADD COLUMN j JSON DEFAULT (JSON_OBJECT()), ALGORITHM=INSTANT", true},
+		{"expression on second column of a list", "ALTER TABLE t ADD COLUMN (x INT, j JSON DEFAULT (JSON_OBJECT()))", true},
+		{"plain numeric literal", "ALTER TABLE t ADD COLUMN n INT DEFAULT 0", false},
+		{"plain string literal", "ALTER TABLE t ADD COLUMN s VARCHAR(10) DEFAULT 'x'", false},
+		{"DEFAULT NULL", "ALTER TABLE t ADD COLUMN n INT NULL DEFAULT NULL", false},
+		{"CURRENT_TIMESTAMP", "ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP", false},
+		{"NOW()", "ALTER TABLE t ADD COLUMN dt DATETIME DEFAULT NOW()", false},
+		{"CURRENT_TIMESTAMP(6) ON UPDATE", "ALTER TABLE t ADD COLUMN dt DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)", false},
+		{"no default", "ALTER TABLE t ADD COLUMN n INT", false},
+		{"virtual generated column is not a default", "ALTER TABLE t ADD COLUMN v INT AS (a+1) VIRTUAL", false},
+		{"column list without expressions", "ALTER TABLE t ADD COLUMN (x INT, y INT DEFAULT 1)", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := Parse(tt.sql)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if result.DDLOp != AddColumn {
+				t.Fatalf("DDLOp = %q, want %q", result.DDLOp, AddColumn)
+			}
+			if result.HasDefaultExpr != tt.want {
+				t.Errorf("HasDefaultExpr = %v, want %v", result.HasDefaultExpr, tt.want)
+			}
+			if len(result.SubOperations) != 1 || result.SubOperations[0].HasDefaultExpr != tt.want {
+				t.Errorf("SubOperations = %+v, want one sub-op with HasDefaultExpr=%v", result.SubOperations, tt.want)
+			}
+		})
+	}
+}
+
+// TestParse_MultipleOps_DefaultExprPerSubOp verifies HasDefaultExpr is set only on
+// the sub-operation that carries the expression default.
+func TestParse_MultipleOps_DefaultExprPerSubOp(t *testing.T) {
+	result, err := Parse("ALTER TABLE t ADD COLUMN x INT, ADD COLUMN j JSON DEFAULT (JSON_OBJECT())")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.DDLOp != MultipleOps {
+		t.Fatalf("DDLOp = %q, want %q", result.DDLOp, MultipleOps)
+	}
+	if len(result.SubOperations) != 2 {
+		t.Fatalf("SubOperations len = %d, want 2", len(result.SubOperations))
+	}
+	if result.SubOperations[0].HasDefaultExpr {
+		t.Errorf("SubOperations[0].HasDefaultExpr = true, want false (ADD COLUMN x INT)")
+	}
+	if !result.SubOperations[1].HasDefaultExpr {
+		t.Errorf("SubOperations[1].HasDefaultExpr = false, want true")
+	}
+}
+
+// TestParse_DefaultExprOnlyForAddColumn verifies that changing the default of an
+// existing column does not set HasDefaultExpr: MySQL runs these as metadata-only
+// (0 rows affected) even with a parenthesized expression.
+func TestParse_DefaultExprOnlyForAddColumn(t *testing.T) {
+	for _, sql := range []string{
+		"ALTER TABLE t ALTER COLUMN a SET DEFAULT (1)",
+		"ALTER TABLE t MODIFY COLUMN a INT DEFAULT (1)",
+	} {
+		result, err := Parse(sql)
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", sql, err)
+		}
+		if result.HasDefaultExpr {
+			t.Errorf("%s: HasDefaultExpr = true, want false", sql)
+		}
+	}
+}

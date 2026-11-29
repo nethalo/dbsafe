@@ -101,6 +101,7 @@ type SubOperation struct {
 	IsUniqueIndex     bool     // ADD UNIQUE KEY/INDEX
 	HasAutoIncrement  bool     // ADD COLUMN ... AUTO_INCREMENT
 	HasNotNull        bool     // ADD COLUMN ... NOT NULL
+	HasDefaultExpr    bool     // ADD COLUMN ... DEFAULT (expr) on any added column
 	IsGeneratedStored bool     // ADD/MODIFY ... AS (...) STORED
 	IsGeneratedColumn bool     // ADD/MODIFY ... AS (...) expression
 	NewEngine         string   // ENGINE=<name>
@@ -128,6 +129,7 @@ type ParsedSQL struct {
 	IndexName          string         // for ADD/DROP INDEX
 	HasNotNull         bool           // ADD COLUMN ... NOT NULL
 	HasDefault         bool           // ADD COLUMN ... DEFAULT
+	HasDefaultExpr     bool           // ADD COLUMN ... DEFAULT (expr): parenthesized expression default, forces COPY
 	HasAutoIncrement   bool           // ADD COLUMN ... AUTO_INCREMENT
 	IsGeneratedStored  bool           // ADD/MODIFY COLUMN ... AS (...) STORED
 	IsGeneratedColumn  bool           // ADD/MODIFY COLUMN has an AS (...) expression (STORED or VIRTUAL)
@@ -380,6 +382,7 @@ func classifyAlterTable(alter *sqlparser.AlterTable, result *ParsedSQL) {
 	result.IsUniqueIndex = subOp.IsUniqueIndex
 	result.HasAutoIncrement = subOp.HasAutoIncrement
 	result.HasNotNull = subOp.HasNotNull
+	result.HasDefaultExpr = subOp.HasDefaultExpr
 	result.IsGeneratedStored = subOp.IsGeneratedStored
 	result.IsGeneratedColumn = subOp.IsGeneratedColumn
 	result.NewEngine = subOp.NewEngine
@@ -405,6 +408,16 @@ func classifyAlterTable(alter *sqlparser.AlterTable, result *ParsedSQL) {
 	case *sqlparser.RenameIndex:
 		result.NewIndexName = opt.NewName.String()
 	}
+}
+
+// hasDefaultExpr reports whether a column definition has an expression default,
+// i.e. DEFAULT (...) in parentheses. MySQL treats any parenthesized default as an
+// expression — even a literal like DEFAULT (1) — and cannot add such a column with
+// ALGORITHM=INSTANT or INPLACE. Unparenthesized literals, NULL, CURRENT_TIMESTAMP
+// and NOW() are parsed with DefaultLiteral=true and stay INSTANT.
+func hasDefaultExpr(col *sqlparser.ColumnDefinition) bool {
+	return col != nil && col.Type != nil && col.Type.Options != nil &&
+		col.Type.Options.Default != nil && !col.Type.Options.DefaultLiteral
 }
 
 // extractAlterOpDetails classifies a single ALTER TABLE option and extracts all
@@ -433,6 +446,13 @@ func extractAlterOpDetails(opt sqlparser.AlterOption) SubOperation {
 			}
 			if o.First || o.After != nil {
 				subOp.IsFirstAfter = true
+			}
+		}
+		// Check every column: ADD COLUMN (a INT, b JSON DEFAULT (...)) puts the
+		// expression on a later column, and MySQL still requires COPY.
+		for _, col := range o.Columns {
+			if hasDefaultExpr(col) {
+				subOp.HasDefaultExpr = true
 			}
 		}
 
