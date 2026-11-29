@@ -536,16 +536,13 @@ func analyzeDDL(input Input, result *Result) {
 	if cls, warn := applyVirtualColumnRules(result.Classification, input.Parsed.SubOperations, input.Meta, v); warn != "" {
 		result.Classification = cls
 		result.Warnings = append(result.Warnings, warn)
-		for i := range result.SubOpResults {
-			c := &result.SubOpResults[i].Classification
-			switch {
-			case cls.Algorithm == AlgoCopy && c.Algorithm != AlgoCopy:
-				c.Algorithm, c.Lock, c.RebuildsTable = AlgoCopy, cls.Lock, true
-				c.Notes = "Part of a statement that a VIRTUAL column change forces to COPY: the whole table is copied."
-			case cls.Algorithm != AlgoCopy && lockCost(string(cls.Lock)) > lockCost(string(c.Lock)):
-				c.Lock = cls.Lock
-			}
-		}
+		alignForcedSubOps(cls, result.SubOpResults, "a VIRTUAL column change")
+	}
+	// FULLTEXT / SPATIAL indexes change how the table can be rebuilt (issue #79).
+	if cls, warn := applyIndexTypeRules(result.Classification, input.Parsed.SubOperations, input.Meta); warn != "" {
+		result.Classification = cls
+		result.Warnings = append(result.Warnings, warn)
+		alignForcedSubOps(cls, result.SubOpResults, "a FULLTEXT/SPATIAL index")
 	}
 
 	// ADD COLUMN ... DEFAULT (UUID()) and similar: MySQL rejects the statement outright
@@ -582,6 +579,11 @@ func analyzeDDL(input Input, result *Result) {
 				result.Warnings = append(result.Warnings,
 					"Requested ALGORITHM=INPLACE is not supported for this statement: "+w+" MySQL will reject this statement with ERROR 1846. Remove ALGORITHM=INPLACE (it runs INSTANT without it).")
 			}
+		}
+		// A requested INPLACE that rebuilds a table with a SPATIAL index blocks writes (#79).
+		if sp := tableHasIndexType(input.Meta, "SPATIAL"); sp && runs.Algorithm == AlgoInplace && runs.RebuildsTable &&
+			lockCost(string(runs.Lock)) < lockCost(string(LockShared)) {
+			runs.Lock = LockShared
 		}
 		result.Classification = runs
 		if result.Classification.Algorithm != natural.Algorithm || result.Classification.Lock != natural.Lock {
@@ -1743,6 +1745,80 @@ func applyVirtualColumnRules(c DDLClassification, subOps []parser.SubOperation, 
 	}
 
 	return c, ""
+}
+
+// alignForcedSubOps makes the per-sub-operation breakdown follow a classification that a
+// table-wide rule forced: under COPY every sub-operation is a copy; otherwise sub-operations
+// take the stricter lock.
+func alignForcedSubOps(cls DDLClassification, results []SubOpResult, cause string) {
+	for i := range results {
+		c := &results[i].Classification
+		switch {
+		case cls.Algorithm == AlgoCopy && c.Algorithm != AlgoCopy:
+			c.Algorithm, c.Lock, c.RebuildsTable = AlgoCopy, cls.Lock, true
+			c.Notes = "Part of a statement that " + cause + " forces to COPY: the whole table is copied."
+		case cls.Algorithm != AlgoCopy && c.Algorithm != AlgoInstant && lockCost(string(cls.Lock)) > lockCost(string(c.Lock)):
+			c.Lock = cls.Lock
+		}
+	}
+}
+
+// applyIndexTypeRules returns the classification for a table that has a FULLTEXT or SPATIAL
+// index (issue #79). Verified on MySQL 8.0.28, 8.0.46 and 8.4.13:
+//   - FULLTEXT: ADD/DROP of a regular column (even where it would be INSTANT) and any table
+//     rebuild are COPY (INSTANT and INPLACE are rejected with ERROR 1846);
+//   - SPATIAL: a table rebuild runs INPLACE but LOCK=NONE is rejected (writes blocked), and
+//     DROP COLUMN cannot run INSTANT; a trailing ADD COLUMN stays INSTANT.
+//
+// Operations that do not rebuild are not affected. Returns c and "" when no rule applies.
+func applyIndexTypeRules(c DDLClassification, subOps []parser.SubOperation, meta *mysql.TableMetadata) (DDLClassification, string) {
+	if c.Algorithm == AlgoCopy || meta == nil {
+		return c, ""
+	}
+	regularAddDrop, regularDrop := false, false
+	for _, s := range subOps {
+		switch s.Op {
+		case parser.AddColumn:
+			if !s.OnlyGeneratedColumns {
+				regularAddDrop = true
+			}
+		case parser.DropColumn:
+			if col := findColumnInfo(meta, s.ColumnName); col == nil || !col.IsVirtualGenerated {
+				regularAddDrop, regularDrop = true, true
+			}
+		}
+	}
+	if tableHasIndexType(meta, "FULLTEXT") && (regularAddDrop || c.RebuildsTable) {
+		return DDLClassification{Algorithm: AlgoCopy, Lock: LockShared, RebuildsTable: true,
+				Notes: "Table with a FULLTEXT index: adding/dropping a column or rebuilding the table is COPY."},
+			"The table has a FULLTEXT index: adding or dropping a column, or any change that rebuilds the table, cannot run INSTANT or INPLACE (MySQL ERROR 1846); the table is copied with writes blocked."
+	}
+	if tableHasIndexType(meta, "SPATIAL") {
+		if c.Algorithm == AlgoInstant && regularDrop {
+			return DDLClassification{Algorithm: AlgoInplace, Lock: LockShared, RebuildsTable: true,
+					Notes: "Table with a SPATIAL index: DROP COLUMN is not INSTANT; INPLACE with LOCK=SHARED."},
+				"The table has a SPATIAL index: DROP COLUMN cannot run INSTANT and rebuilds the table with writes blocked (LOCK=NONE is rejected with ERROR 1846)."
+		}
+		if c.Algorithm == AlgoInplace && c.RebuildsTable && lockCost(string(c.Lock)) < lockCost(string(LockShared)) {
+			c.Lock = LockShared
+			c.Notes = "Table with a SPATIAL index: the rebuild needs LOCK=SHARED."
+			return c, "The table has a SPATIAL index: rebuilding it blocks writes (LOCK=NONE is rejected with ERROR 1846)."
+		}
+	}
+	return c, ""
+}
+
+// tableHasIndexType reports whether the table has an index of the given type (e.g. FULLTEXT).
+func tableHasIndexType(meta *mysql.TableMetadata, idxType string) bool {
+	if meta == nil {
+		return false
+	}
+	for _, ix := range meta.Indexes {
+		if strings.EqualFold(ix.Type, idxType) {
+			return true
+		}
+	}
+	return false
 }
 
 // plainIndex reports whether name is a known non-unique BTREE index of the table.
