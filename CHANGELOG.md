@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+- `ADD COLUMN` with an expression default (`DEFAULT (...)`, e.g. `DEFAULT (JSON_OBJECT())`) was reported as `INSTANT` / SAFE with a suggested `ALGORITHM=INSTANT` DDL. MySQL rejects `INSTANT` and `INPLACE` for it and copies the whole table, blocking writes. It is now classified as `COPY` / `LOCK=SHARED` with a table rebuild and a warning explaining why. Applies to any parenthesized default, to every column of `ADD COLUMN (a ..., b ...)`, and to compound `ALTER`s. Verified on MySQL 8.0.28, 8.0.46 and 8.4.13 (#59)
+
 ## [0.6.4] - 2026-07-16
 
 ### Fixed

@@ -385,6 +385,14 @@ func analyzeDDL(input Input, result *Result) {
 		)
 	}
 
+	// For ADD COLUMN with an expression default (DEFAULT (...)): MySQL rejects INSTANT and
+	// INPLACE (ER_ALTER_OPERATION_NOT_SUPPORTED) and only COPY works (issue #59, MySQL bug
+	// #112153). Verified on 8.0.28, 8.0.46 and 8.4.13.
+	if input.Parsed.DDLOp == parser.AddColumn && input.Parsed.HasDefaultExpr {
+		result.Classification = defaultExprClassification()
+		result.Warnings = append(result.Warnings, defaultExprWarning)
+	}
+
 	// For ADD STORED generated column: always requires COPY with SHARED lock.
 	// MySQL must rewrite all rows to compute and store the generated values.
 	// ADD VIRTUAL generated column is already INSTANT from the matrix.
@@ -905,6 +913,11 @@ func classifySubOp(subOp parser.SubOperation, meta *mysql.TableMetadata, fkCheck
 				Notes: "ADD STORED generated column requires COPY algorithm."}
 			warnings = append(warnings, "STORED generated column in compound ALTER: COPY with LOCK=SHARED required.")
 		}
+		// Expression default (DEFAULT (...)) requires COPY (issue #59).
+		if subOp.HasDefaultExpr {
+			cls = defaultExprClassification()
+			warnings = append(warnings, defaultExprWarning)
+		}
 
 	case parser.DropColumn:
 		if meta != nil {
@@ -1005,6 +1018,20 @@ func classifySubOp(subOp parser.SubOperation, meta *mysql.TableMetadata, fkCheck
 	}
 
 	return cls, warnings
+}
+
+// defaultExprWarning explains why ADD COLUMN ... DEFAULT (expr) cannot run online.
+const defaultExprWarning = "ADD COLUMN with an expression default (DEFAULT (...)): MySQL rejects ALGORITHM=INSTANT and INPLACE for this and copies the whole table, evaluating the expression for every existing row. Writes are blocked during the copy."
+
+// defaultExprClassification is the classification for ADD COLUMN with an expression
+// default: COPY with SHARED lock and a full table rebuild, on every 8.0/8.4 version.
+func defaultExprClassification() DDLClassification {
+	return DDLClassification{
+		Algorithm:     AlgoCopy,
+		Lock:          LockShared,
+		RebuildsTable: true,
+		Notes:         "ADD COLUMN with an expression default requires COPY: MySQL must evaluate the DEFAULT expression for every existing row. Reads allowed, writes blocked during the copy.",
+	}
 }
 
 // aggregateMultipleOps classifies a MULTIPLE_OPS ALTER TABLE by applying live-metadata
