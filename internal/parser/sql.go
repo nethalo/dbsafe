@@ -53,6 +53,7 @@ const (
 	SetDefault          DDLOperation = "SET_DEFAULT"
 	DropDefault         DDLOperation = "DROP_DEFAULT"
 	RenameIndex         DDLOperation = "RENAME_INDEX"
+	RenameColumn        DDLOperation = "RENAME_COLUMN"
 	AddFulltextIndex    DDLOperation = "ADD_FULLTEXT_INDEX"
 	AddSpatialIndex     DDLOperation = "ADD_SPATIAL_INDEX"
 	ChangeAutoIncrement DDLOperation = "CHANGE_AUTO_INCREMENT"
@@ -91,7 +92,8 @@ const (
 type SubOperation struct {
 	Op                DDLOperation
 	ColumnName        string   // ADD/DROP/MODIFY/CHANGE COLUMN (new name for CHANGE)
-	OldColumnName     string   // CHANGE COLUMN original name
+	OldColumnName     string   // CHANGE/RENAME COLUMN original name
+	NewColumnName     string   // RENAME COLUMN new name
 	NewColumnType     string   // CHANGE/MODIFY COLUMN base type
 	NewColumnCharset  string   // MODIFY/CHANGE COLUMN explicit CHARACTER SET
 	NewColumnNullable *bool    // MODIFY COLUMN NULL/NOT NULL
@@ -391,6 +393,9 @@ func classifyAlterTable(alter *sqlparser.AlterTable, result *ParsedSQL) {
 	// all existing single-op analyzer paths.
 	result.ColumnName = subOp.ColumnName
 	result.OldColumnName = subOp.OldColumnName
+	if subOp.Op == RenameColumn {
+		result.NewColumnName = subOp.NewColumnName
+	}
 	result.NewColumnType = subOp.NewColumnType
 	result.NewColumnCharset = subOp.NewColumnCharset
 	result.NewColumnCollation = subOp.NewColumnCollation
@@ -629,6 +634,13 @@ func extractAlterOpDetails(opt sqlparser.AlterOption) SubOperation {
 	case *sqlparser.RenameIndex:
 		subOp.IndexName = o.OldName.String()
 
+	case *sqlparser.RenameColumn:
+		if o.OldName != nil && o.NewName != nil {
+			subOp.OldColumnName = o.OldName.Name.String()
+			subOp.ColumnName = subOp.OldColumnName
+			subOp.NewColumnName = o.NewName.Name.String()
+		}
+
 	case sqlparser.TableOptions:
 		for _, tableOpt := range o {
 			switch strings.ToUpper(tableOpt.Name) {
@@ -655,6 +667,8 @@ func classifySingleAlterOp(opt sqlparser.AlterOption) DDLOperation {
 		return ModifyColumn
 	case *sqlparser.ChangeColumn:
 		return ChangeColumn
+	case *sqlparser.RenameColumn:
+		return RenameColumn
 	case *sqlparser.AddIndexDefinition:
 		switch opt.IndexDefinition.Info.Type {
 		case sqlparser.IndexTypePrimary:

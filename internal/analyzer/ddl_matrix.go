@@ -277,6 +277,13 @@ var ddlMatrix = map[matrixKey]DDLClassification{
 	// RENAME INDEX
 	// Metadata-only. MySQL renames the index in the data dictionary without touching data pages.
 	// ═══════════════════════════════════════════════════
+	// RENAME COLUMN: INSTANT from 8.0.28 (refined by patch in refineRenameColumn); before
+	// that INPLACE, metadata-only. Verified on 8.0.28, 8.0.46 and 8.4.13.
+	{parser.RenameColumn, V8_0_Early}:   {Algorithm: AlgoInplace, Lock: LockNone, RebuildsTable: false, Notes: "INPLACE, metadata-only."},
+	{parser.RenameColumn, V8_0_Instant}: {Algorithm: AlgoInplace, Lock: LockNone, RebuildsTable: false, Notes: "INPLACE, metadata-only (INSTANT from 8.0.28)."},
+	{parser.RenameColumn, V8_0_Full}:    {Algorithm: AlgoInstant, Lock: LockNone, RebuildsTable: false, Notes: "INSTANT, metadata-only."},
+	{parser.RenameColumn, V8_4_LTS}:     {Algorithm: AlgoInstant, Lock: LockNone, RebuildsTable: false, Notes: "INSTANT, metadata-only."},
+
 	{parser.RenameIndex, V8_0_Early}:   {Algorithm: AlgoInplace, Lock: LockNone, RebuildsTable: false, Notes: "INPLACE, metadata-only. Very fast."},
 	{parser.RenameIndex, V8_0_Instant}: {Algorithm: AlgoInplace, Lock: LockNone, RebuildsTable: false, Notes: "INPLACE, metadata-only. Very fast."},
 	{parser.RenameIndex, V8_0_Full}:    {Algorithm: AlgoInplace, Lock: LockNone, RebuildsTable: false, Notes: "INPLACE, metadata-only. Very fast."},

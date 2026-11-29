@@ -38,7 +38,7 @@ func GenerateIdempotentSP(parsed *parser.ParsedSQL, database, table string) (sp 
 		}
 		return buildSP(procName, "IF", columnExistsCondition(database, table, parsed.ColumnName), ddl), ""
 
-	case parser.ChangeColumn:
+	case parser.ChangeColumn, parser.RenameColumn:
 		colName := parsed.OldColumnName
 		if colName == "" {
 			return "", "Cannot generate idempotent SP: old column name not detected."
