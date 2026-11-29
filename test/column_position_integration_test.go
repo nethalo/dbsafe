@@ -57,13 +57,22 @@ func TestIntegration_AddColumnPosition_MatchesServer(t *testing.T) {
 	}
 	order := []analyzer.Algorithm{analyzer.AlgoInstant, analyzer.AlgoInplace, analyzer.AlgoCopy}
 
-	for _, server := range []struct{ name, dsn string }{
-		{"8.0.28", get8028DSN()},
-		{"standalone", getStandaloneDSN()},
-		{"lts", getLTSDSN()},
+	for _, server := range []struct {
+		name, dsn string
+		required  bool // fail instead of skip when unreachable
+	}{
+		// 8.0.28 is the only server here where positional adds are not INSTANT, so
+		// it is the one that actually exercises the fix: setting MYSQL_8028_DSN makes
+		// an unreachable server a failure rather than a silent skip.
+		{"8.0.28", get8028DSN(), os.Getenv("MYSQL_8028_DSN") != ""},
+		{"standalone", getStandaloneDSN(), false},
+		{"lts", getLTSDSN(), false},
 	} {
 		t.Run(server.name, func(t *testing.T) {
 			if err := waitForMySQL(server.dsn, 30); err != nil {
+				if server.required {
+					t.Fatal("MySQL required by MYSQL_8028_DSN is not available:", err)
+				}
 				t.Skip("MySQL not available:", err)
 			}
 			db, err := sql.Open("mysql", server.dsn)
@@ -129,9 +138,16 @@ func TestIntegration_AddColumnPosition_MatchesServer(t *testing.T) {
 						}
 					}
 
+					// Run with dbsafe's algorithm and, for INPLACE, its lock too (MySQL only
+					// accepts LOCK=DEFAULT with ALGORITHM=INSTANT), so a wrong LOCK=NONE
+					// claim is caught by the server.
+					verdict := ", ALGORITHM=" + string(c.Algorithm)
+					if c.Algorithm == analyzer.AlgoInplace {
+						verdict += ", LOCK=" + string(c.Lock)
+					}
 					before := tableID(t, db, table)
-					if _, err := db.Exec(stmt + ", ALGORITHM=" + string(c.Algorithm)); err != nil {
-						t.Fatalf("ALGORITHM=%s (dbsafe verdict) rejected by MySQL %s: %v", c.Algorithm, version.String(), err)
+					if _, err := db.Exec(stmt + verdict); err != nil {
+						t.Fatalf("%s (dbsafe verdict) rejected by MySQL %s: %v", verdict, version.String(), err)
 					}
 					if rebuilt := tableID(t, db, table) != before; rebuilt != c.RebuildsTable {
 						t.Errorf("server rebuilt the table = %v, dbsafe RebuildsTable = %v", rebuilt, c.RebuildsTable)
