@@ -547,6 +547,17 @@ func analyzeDDL(input Input, result *Result) {
 		result.Warnings = append(kept, unsafeDefaultWarning(unsafeFn))
 	}
 
+	// An explicit, valid but more expensive ALGORITHM= (or stricter LOCK=) in the statement
+	// is what MySQL runs (issue #72): risk, method and disk estimate follow it. The natural
+	// classification is kept for the suggested DDL and the "more expensive" warning.
+	natural := result.Classification
+	if unsafeFn == "" {
+		result.Classification = applyRequestedAlgorithmLock(natural, input.Parsed, input.Meta)
+		if result.Classification.Algorithm != natural.Algorithm || result.Classification.Lock != natural.Lock {
+			alignRequestedSubOps(result.Classification, input.Parsed.SubOperations, result.SubOpResults, input.Meta)
+		}
+	}
+
 	// Determine risk and method based on algorithm
 	// Note: Column validation may have already set Risk to RiskDangerous, which we preserve
 	switch result.Classification.Algorithm {
@@ -589,12 +600,14 @@ func analyzeDDL(input Input, result *Result) {
 				result.AlternativeMethod = ExecPtOSC
 				result.MethodRationale = ghostPreferredRationale
 				if result.Risk == RiskDangerous && result.Recommendation == "" {
-					result.Recommendation = "INPLACE with SHARED lock on a large table. Use an online schema change tool to avoid blocking writes."
+					result.Recommendation = fmt.Sprintf("INPLACE with %s lock on a large table. Use an online schema change tool to avoid %s.",
+						result.Classification.Lock, blockedByLock(result.Classification.Lock))
 				}
 			} else {
 				if result.Risk != RiskDangerous {
 					result.Risk = RiskCaution
-					result.Recommendation = "INPLACE with SHARED lock. Reads allowed but writes blocked. Table is small enough for direct execution during low-traffic window."
+					result.Recommendation = fmt.Sprintf("INPLACE with %s lock: %s. Table is small enough for direct execution during low-traffic window.",
+						result.Classification.Lock, lockEffect(result.Classification.Lock))
 				}
 				result.Method = ExecDirect
 			}
@@ -627,16 +640,22 @@ func analyzeDDL(input Input, result *Result) {
 				result.AlternativeMethod = ExecPtOSC
 				result.MethodRationale = ghostPreferredRationale
 				if result.Recommendation == "" {
-					result.Recommendation = "COPY algorithm on a large table. Use an online schema change tool to avoid blocking writes."
+					result.Recommendation = fmt.Sprintf("COPY algorithm on a large table. Use an online schema change tool to avoid %s.", blockedByLock(result.Classification.Lock))
 				}
 			}
 		} else {
 			if result.Risk != RiskDangerous {
 				result.Risk = RiskCaution
-				result.Recommendation = "COPY algorithm rebuilds the table. Table is small enough for direct execution during low-traffic window."
+				result.Recommendation = fmt.Sprintf("COPY algorithm rebuilds the table (%s). Table is small enough for direct execution during low-traffic window.", lockEffect(result.Classification.Lock))
 			}
 			result.Method = ExecDirect
 		}
+	}
+
+	// A needless ALGORITHM= request: say first that removing it is the cheapest fix.
+	if result.Classification.Algorithm != natural.Algorithm && unsafeFn == "" && result.Recommendation != "" {
+		result.Recommendation = fmt.Sprintf("Remove ALGORITHM=%s: without it this runs ALGORITHM=%s. As written: %s",
+			result.Classification.Algorithm, natural.Algorithm, result.Recommendation)
 	}
 
 	// gh-ost cannot operate on tables with triggers: its shadow table approach causes triggers
@@ -696,11 +715,11 @@ func analyzeDDL(input Input, result *Result) {
 
 	// Build an optimized copy-paste DDL for ALTER TABLE with INSTANT/INPLACE algorithm.
 	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(input.Parsed.RawSQL)), "ALTER TABLE") {
-		result.OptimizedDDL = buildOptimizedDDL(input.Parsed.RawSQL, result.Classification)
+		result.OptimizedDDL = buildOptimizedDDL(input.Parsed.RawSQL, natural)
 	}
 
 	// Warn when an explicit ALGORITHM=/LOCK= request conflicts with what the operation supports.
-	checkRequestedAlgorithmLock(input.Parsed, result)
+	checkRequestedAlgorithmLock(input.Parsed, natural, result)
 	if w := instantFKRenameBugWarning(input.Parsed, input.Meta); w != "" {
 		// "MySQL will reject this statement" would be wrong: the change is applied.
 		kept := result.Warnings[:0]
@@ -943,17 +962,121 @@ func lockCost(l string) int {
 	return -1
 }
 
+// applyRequestedAlgorithmLock returns what MySQL runs when the statement asks for a valid but
+// more expensive ALGORITHM, or a stricter LOCK, than the operation needs (issue #72). A
+// request MySQL rejects (cheaper than supported) leaves c unchanged; the warning covers it.
+// Verified on 8.0.28, 8.0.46 and 8.4.13:
+//   - ALGORITHM=INPLACE on an INSTANT operation runs INPLACE; ADD/DROP of a regular column
+//     then rebuilds the table, other operations (SET DEFAULT, ...) do not;
+//   - ALGORITHM=COPY always copies the table (LOCK=SHARED unless EXCLUSIVE is asked);
+//   - LOCK= without ALGORITHM= leaves an INSTANT operation INSTANT, and is honored by an
+//     INPLACE or COPY one (ADD INDEX, LOCK=SHARED blocks writes).
+func applyRequestedAlgorithmLock(c DDLClassification, p *parser.ParsedSQL, meta *mysql.TableMetadata) DDLClassification {
+	nat := algorithmCost(string(c.Algorithm))
+	if nat < 0 {
+		return c // DEPENDS or unclassified
+	}
+	req := algorithmCost(p.RequestedAlgorithm)
+	if req >= 0 && req < nat {
+		return c // rejected by MySQL
+	}
+	out := c
+	if req > nat {
+		reqName := strings.ToUpper(p.RequestedAlgorithm)
+		switch Algorithm(reqName) {
+		case AlgoInplace:
+			out = DDLClassification{Algorithm: AlgoInplace, Lock: LockNone,
+				RebuildsTable: c.RebuildsTable || requestedInplaceRebuilds(p, meta)}
+		case AlgoCopy:
+			out = DDLClassification{Algorithm: AlgoCopy, Lock: LockShared, RebuildsTable: true}
+		}
+		out.Notes = fmt.Sprintf("Runs as requested with ALGORITHM=%s; the operation itself supports ALGORITHM=%s.", reqName, c.Algorithm)
+	}
+	if out.Algorithm != AlgoInstant {
+		if l := lockCost(p.RequestedLock); l > lockCost(string(out.Lock)) {
+			out.Lock = LockLevel(strings.ToUpper(p.RequestedLock))
+		}
+	}
+	return out
+}
+
+// alignRequestedSubOps makes the per-sub-operation breakdown match a classification that a
+// requested ALGORITHM= raised (issue #72): every cheaper sub-operation runs with the requested
+// algorithm. Under INPLACE an ADD/DROP of a regular column rebuilds, other sub-operations do
+// not; under COPY every sub-operation is a copy.
+func alignRequestedSubOps(runs DDLClassification, subOps []parser.SubOperation, results []SubOpResult, meta *mysql.TableMetadata) {
+	for i := range results {
+		c := &results[i].Classification
+		if algorithmCost(string(c.Algorithm)) >= algorithmCost(string(runs.Algorithm)) {
+			// Same (or stronger) algorithm: only a stricter requested lock applies.
+			if c.Algorithm != AlgoInstant && lockCost(string(runs.Lock)) > lockCost(string(c.Lock)) {
+				c.Lock = runs.Lock
+			}
+			continue
+		}
+		c.Algorithm = runs.Algorithm
+		switch runs.Algorithm {
+		case AlgoCopy:
+			c.Lock = runs.Lock
+			c.RebuildsTable = true
+		case AlgoInplace:
+			if lockCost(string(runs.Lock)) > lockCost(string(c.Lock)) {
+				c.Lock = runs.Lock
+			}
+			if i < len(subOps) && instantFallbackRebuilds(subOps[i], meta) {
+				c.RebuildsTable = true
+			}
+		}
+		c.Notes = fmt.Sprintf("Runs as requested with ALGORITHM=%s.", runs.Algorithm)
+	}
+}
+
+// lockEffect describes, in words, what a lock level blocks.
+func lockEffect(l LockLevel) string {
+	switch l {
+	case LockExclusive:
+		return "reads and writes blocked"
+	case LockShared:
+		return "reads allowed but writes blocked"
+	}
+	return "concurrent reads and writes allowed"
+}
+
+// blockedByLock names what an online tool avoids blocking for a lock level.
+func blockedByLock(l LockLevel) string {
+	if l == LockExclusive {
+		return "blocking reads and writes"
+	}
+	return "blocking writes"
+}
+
+// requestedInplaceRebuilds reports whether forcing ALGORITHM=INPLACE on an INSTANT statement
+// rebuilds the table: it does when any operation is an ADD/DROP of a regular column (the
+// same fallback as a compound ALTER that cannot run INSTANT, issue #63).
+func requestedInplaceRebuilds(p *parser.ParsedSQL, meta *mysql.TableMetadata) bool {
+	ops := p.SubOperations
+	if len(ops) == 0 {
+		ops = []parser.SubOperation{{Op: p.DDLOp, ColumnName: p.ColumnName}}
+	}
+	for _, op := range ops {
+		if instantFallbackRebuilds(op, meta) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkRequestedAlgorithmLock compares an explicit ALGORITHM=/LOCK= request in the statement
-// against the analyzed classification and warns when MySQL would reject the statement
+// against the operation's own classification c (and, for the lock, against what runs:
+// result.Classification) and warns when MySQL would reject the statement
 // (requested mode less restrictive than the operation supports) or when the request forces
 // a more expensive mode than necessary.
-func checkRequestedAlgorithmLock(parsed *parser.ParsedSQL, result *Result) {
+func checkRequestedAlgorithmLock(parsed *parser.ParsedSQL, c DDLClassification, result *Result) {
 	// MySQL rejects the statement for another reason, already explained; an
 	// ER_ALTER_OPERATION_NOT_SUPPORTED warning would name the wrong error.
 	if result.Method == ExecRewrite {
 		return
 	}
-	c := result.Classification
 
 	if req := algorithmCost(parsed.RequestedAlgorithm); req >= 0 {
 		supported := algorithmCost(string(c.Algorithm))
@@ -982,11 +1105,20 @@ func checkRequestedAlgorithmLock(parsed *parser.ParsedSQL, result *Result) {
 		))
 	}
 
+	// The lock is checked against what runs: ALGORITHM=COPY, LOCK=NONE is rejected even
+	// when the operation itself would support LOCK=NONE.
 	if req := lockCost(parsed.RequestedLock); req >= 0 {
-		supported := lockCost(string(c.Lock))
+		supported := lockCost(string(result.Classification.Lock))
 		if supported >= 0 && req < supported {
 			result.Warnings = append(result.Warnings, fmt.Sprintf(
-				"Requested LOCK=%s is not supported for this operation (requires LOCK=%s). MySQL will reject this statement.",
+				"Requested LOCK=%s is not supported for this operation as written (ALGORITHM=%s requires LOCK=%s). MySQL will reject this statement.",
+				strings.ToUpper(parsed.RequestedLock), result.Classification.Algorithm, result.Classification.Lock,
+			))
+		}
+		// A stricter lock than the operation needs is honored by MySQL: say it can be dropped.
+		if natural := lockCost(string(c.Lock)); c.Algorithm != AlgoInstant && result.Classification.Algorithm == c.Algorithm && natural >= 0 && req > natural && supported >= 0 && req <= supported {
+			result.Warnings = append(result.Warnings, fmt.Sprintf(
+				"Requested LOCK=%s blocks more than necessary: this operation supports LOCK=%s.",
 				strings.ToUpper(parsed.RequestedLock), c.Lock,
 			))
 		}
