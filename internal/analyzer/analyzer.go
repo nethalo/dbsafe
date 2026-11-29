@@ -58,6 +58,9 @@ const (
 	ExecPtOSC   ExecutionMethod = "PT-ONLINE-SCHEMA-CHANGE"
 	ExecChunked ExecutionMethod = "CHUNKED"
 	ExecRSU     ExecutionMethod = "RSU" // Rolling Schema Upgrade (Galera)
+	// ExecRewrite means the statement cannot run as written (MySQL rejects it) and must be
+	// rewritten first; no tool or direct execution is recommended.
+	ExecRewrite ExecutionMethod = "REWRITE_REQUIRED"
 )
 
 // ConnectionInfo holds non-sensitive connection details for command generation.
@@ -667,18 +670,14 @@ func analyzeDDL(input Input, result *Result) {
 
 	// The statement cannot run as written, and gh-ost / pt-osc fail the same way on their
 	// shadow table (verified: the error also happens on an empty table). Replace the
-	// tool recommendation with the three-step rewrite.
+	// tool recommendation with the rewrite.
 	if unsafeFn != "" {
-		result.Method = ExecDirect
+		result.Method = ExecRewrite
 		result.AlternativeMethod = ""
 		result.MethodRationale = ""
 		result.ExecutionCommand = ""
 		result.AlternativeExecutionCommand = ""
-		result.Recommendation = fmt.Sprintf(
-			"Do not run this ALTER as written: MySQL rejects it because the DEFAULT uses %s. "+
-				"Rewrite it in three steps: (1) ADD COLUMN without that default, (2) backfill existing rows in chunks, "+
-				"(3) ALTER TABLE ... ALTER COLUMN ... SET DEFAULT (...).",
-			unsafeFuncDisplay(unsafeFn))
+		result.Recommendation = unsafeDefaultRecommendation(unsafeFn)
 	}
 
 	// Build an optimized copy-paste DDL for ALTER TABLE with INSTANT/INPLACE algorithm.
@@ -752,6 +751,11 @@ func lockCost(l string) int {
 // (requested mode less restrictive than the operation supports) or when the request forces
 // a more expensive mode than necessary.
 func checkRequestedAlgorithmLock(parsed *parser.ParsedSQL, result *Result) {
+	// MySQL rejects the statement for another reason, already explained; an
+	// ER_ALTER_OPERATION_NOT_SUPPORTED warning would name the wrong error.
+	if result.Method == ExecRewrite {
+		return
+	}
 	c := result.Classification
 
 	if req := algorithmCost(parsed.RequestedAlgorithm); req >= 0 {
@@ -1071,6 +1075,12 @@ func unsafeFuncDisplay(fn string) string {
 // unsafeDefaultWarning explains why ADD COLUMN ... DEFAULT (<fn>) is rejected and how to
 // rewrite it. Behavior verified on MySQL 8.0.28, 8.0.46 and 8.4.13 (issue #60).
 func unsafeDefaultWarning(fn string) string {
+	if parser.DefaultFuncDisallowed(fn) {
+		return fmt.Sprintf(
+			"DEFAULT (...) uses %s: MySQL will reject this statement with ERROR 3770 because this function is not allowed in a DEFAULT expression at all, "+
+				"on any version or setting. Remove it from the column definition; if existing rows need a value, backfill them in chunks after adding the column.",
+			unsafeFuncDisplay(fn))
+	}
 	older := ""
 	switch fn {
 	case "user", "current_user", "session_user", "system_user":
@@ -1082,6 +1092,19 @@ func unsafeDefaultWarning(fn string) string {
 			"gh-ost and pt-online-schema-change fail the same way. Instead, add the column without this default, "+
 			"backfill existing rows in chunks, then set the default with ALTER TABLE ... ALTER COLUMN ... SET DEFAULT (...), which does not touch existing rows.",
 		unsafeFuncDisplay(fn), older)
+}
+
+// unsafeDefaultRecommendation is the recommendation shown instead of a method when the
+// ADD COLUMN default makes MySQL reject the statement.
+func unsafeDefaultRecommendation(fn string) string {
+	if parser.DefaultFuncDisallowed(fn) {
+		return fmt.Sprintf("Do not run this ALTER as written: MySQL does not allow %s in a DEFAULT expression. Remove it from the column definition.", unsafeFuncDisplay(fn))
+	}
+	return fmt.Sprintf(
+		"Do not run this ALTER as written: MySQL rejects it because the DEFAULT uses %s. "+
+			"Rewrite it in three steps: (1) ADD COLUMN without that default, (2) backfill existing rows in chunks, "+
+			"(3) ALTER TABLE ... ALTER COLUMN ... SET DEFAULT (...).",
+		unsafeFuncDisplay(fn))
 }
 
 // defaultExprWarning explains why ADD COLUMN ... DEFAULT (expr) cannot run online.

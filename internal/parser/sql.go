@@ -102,7 +102,7 @@ type SubOperation struct {
 	HasAutoIncrement  bool     // ADD COLUMN ... AUTO_INCREMENT
 	HasNotNull        bool     // ADD COLUMN ... NOT NULL
 	HasDefaultExpr    bool     // ADD COLUMN ... DEFAULT (expr) on any added column
-	UnsafeDefaultFunc string   // ADD COLUMN ... DEFAULT (expr) calling a nondeterministic function MySQL rejects (lowercase name, e.g. "uuid"); "" if none
+	UnsafeDefaultFunc string   // ADD COLUMN ... DEFAULT (expr) calling a function MySQL rejects there (lowercase name, e.g. "uuid"); "" if none. See DefaultFuncDisallowed.
 	IsGeneratedStored bool     // ADD/MODIFY ... AS (...) STORED
 	IsGeneratedColumn bool     // ADD/MODIFY ... AS (...) expression
 	NewEngine         string   // ENGINE=<name>
@@ -421,19 +421,40 @@ func hasDefaultExpr(col *sqlparser.ColumnDefinition) bool {
 		col.Type.Options.Default != nil && !col.Type.Options.DefaultLiteral
 }
 
-// unsafeDefaultFuncs are the functions that make MySQL reject ADD COLUMN ... DEFAULT (expr)
-// with ERROR 1674 ("Statement is unsafe because it uses a system function that may return
-// a different value on the replica") under ROW/MIXED binlog format, even with log_bin=OFF.
-// Verified on 8.0.28, 8.0.46 and 8.4.13 (issue #60). NOW(), CURRENT_TIMESTAMP,
-// UNIX_TIMESTAMP(), CURRENT_DATE, CONNECTION_ID() and DATABASE() are accepted.
-var unsafeDefaultFuncs = map[string]bool{
-	"uuid": true, "uuid_short": true, "rand": true, "sysdate": true,
-	"user": true, "current_user": true, "session_user": true, "system_user": true,
+// Functions that make MySQL reject ADD COLUMN ... DEFAULT (expr). Verified on MySQL
+// 8.0.28, 8.0.46 and 8.4.13 (issue #60). Accepted there, and therefore not listed:
+// NOW()/CURRENT_TIMESTAMP/LOCALTIME/UTC_TIMESTAMP()/CURTIME()/CURRENT_DATE,
+// UNIX_TIMESTAMP(), CONNECTION_ID(), DATABASE()/SCHEMA(), CURRENT_ROLE(),
+// STATEMENT_DIGEST(), PS_CURRENT_THREAD_ID(), JSON_OBJECT().
+var (
+	// nondeterministicDefaultFuncs: ERROR 1674 ("unsafe ... may return a different value on
+	// the replica") under ROW/MIXED binlog format, even with log_bin=OFF and on an empty
+	// table; RAND is rejected even with a seed. On 8.0.28 the USER family gives ERROR 3770.
+	nondeterministicDefaultFuncs = map[string]bool{
+		"uuid": true, "uuid_short": true, "rand": true, "random_bytes": true, "sysdate": true,
+		"user": true, "current_user": true, "session_user": true, "system_user": true,
+	}
+	// disallowedDefaultFuncs: ERROR 3770 ("Default value expression ... contains a
+	// disallowed function") on every version and binlog setting.
+	disallowedDefaultFuncs = map[string]bool{
+		"sleep": true, "benchmark": true, "version": true, "icu_version": true,
+		"last_insert_id": true, "found_rows": true, "row_count": true, "load_file": true,
+		"get_lock": true, "release_lock": true, "is_free_lock": true, "is_used_lock": true, "release_all_locks": true,
+		"source_pos_wait": true, "master_pos_wait": true,
+	}
+)
+
+// DefaultFuncDisallowed reports whether a function name recorded in UnsafeDefaultFunc is
+// never allowed in a DEFAULT expression (ERROR 3770), as opposed to being rejected as
+// nondeterministic (ERROR 1674).
+func DefaultFuncDisallowed(name string) bool {
+	return disallowedDefaultFuncs[name]
 }
 
-// unsafeDefaultFunc returns the lowercase name of the first nondeterministic function
-// MySQL rejects in an ADD COLUMN default expression, or "" if there is none. It walks
-// the parsed expression, so a string literal such as 'rand()' never matches.
+// unsafeDefaultFunc returns the lowercase name of the first function MySQL rejects in an
+// ADD COLUMN default expression, or "" if there is none. It walks the parsed expression,
+// so a string literal such as 'rand()' never matches, and it ignores schema-qualified
+// calls such as mydb.rand(), which are stored functions, not the built-ins.
 func unsafeDefaultFunc(expr sqlparser.Expr) string {
 	if expr == nil {
 		return ""
@@ -447,11 +468,15 @@ func unsafeDefaultFunc(expr sqlparser.Expr) string {
 		var name string
 		switch n := node.(type) {
 		case *sqlparser.FuncExpr:
-			name = n.Name.Lowered()
+			if n.Qualifier.IsEmpty() {
+				name = n.Name.Lowered()
+			}
 		case *sqlparser.CurTimeFuncExpr: // SYSDATE is parsed with NOW() and friends
 			name = n.Name.Lowered()
+		case *sqlparser.LockingFunc: // GET_LOCK, RELEASE_LOCK, IS_FREE_LOCK, IS_USED_LOCK, RELEASE_ALL_LOCKS
+			name = strings.ToLower(n.Type.ToString())
 		}
-		if unsafeDefaultFuncs[name] {
+		if nondeterministicDefaultFuncs[name] || disallowedDefaultFuncs[name] {
 			found = name
 			return false, nil
 		}

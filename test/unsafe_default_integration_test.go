@@ -33,6 +33,19 @@ func TestIntegration_UnsafeDefault_MatchesServer(t *testing.T) {
 		{"SYSDATE()", true},
 		{"CONCAT('x', UUID())", true},
 		{"CURRENT_USER", true},
+		{"USER()", true},
+		{"SESSION_USER()", true},
+		{"SYSTEM_USER()", true},
+		{"RANDOM_BYTES(4)", true},
+		{"RAND(1)", true},
+		{"SLEEP(0)", true},
+		{"VERSION()", true},
+		{"GET_LOCK('a', 0)", true},
+		{"RELEASE_ALL_LOCKS()", true},
+		{"UNIX_TIMESTAMP()", false},
+		{"DATABASE()", false},
+		{"CURRENT_ROLE()", false},
+		{"UTC_TIMESTAMP()", false},
 		{"NOW()", false},
 		{"CURRENT_DATE", false},
 		{"CONNECTION_ID()", false},
@@ -85,7 +98,7 @@ func TestIntegration_UnsafeDefault_MatchesServer(t *testing.T) {
 					})
 					flagged := false
 					for _, w := range result.Warnings {
-						if strings.Contains(w, "MySQL will reject this statement") {
+						if strings.Contains(w, "MySQL will reject this statement with ERROR") {
 							flagged = true
 						}
 					}
