@@ -1092,41 +1092,47 @@ func TestSpec_4_5_ModifyStoredColumnReorder_IsCopy(t *testing.T) {
 	}
 }
 
-// 4.6 MODIFY VIRTUAL generated column order (FIRST/AFTER) — INPLACE+NONE+rebuild=false.
-// Reordering a VIRTUAL column is metadata-only: there is no stored data to move.
-func TestSpec_4_6_ModifyVirtualColumnReorder_IsInplaceNoRebuild(t *testing.T) {
-	input := Input{
-		Parsed: &parser.ParsedSQL{
-			Type:              parser.DDL,
-			RawSQL:            "ALTER TABLE gen_col_test MODIFY COLUMN total_virtual DECIMAL(12,2) AS (price * quantity) VIRTUAL AFTER id",
-			Table:             "gen_col_test",
-			DDLOp:             parser.ModifyColumn,
-			ColumnName:        "total_virtual",
-			NewColumnType:     "decimal(12,2)",
-			IsFirstAfter:      true,
-			IsGeneratedColumn: true,
-			IsGeneratedStored: false,
-		},
-		Meta: &mysql.TableMetadata{
-			Database: "demo",
-			Table:    "gen_col_test",
-			Columns: []mysql.ColumnInfo{
-				{Name: "total_virtual", Type: "decimal(12,2)", Nullable: false, Position: 5, IsStoredGenerated: false},
+// 4.6 MODIFY VIRTUAL generated column order (FIRST/AFTER). Measured on real servers
+// (issue #65): MySQL 8.0 rejects INPLACE (ERROR 1846) and copies the table; 8.4 does it
+// INSTANT.
+func TestSpec_4_6_ModifyVirtualColumnReorder(t *testing.T) {
+	for _, tc := range []struct {
+		v           mysql.ServerVersion
+		wantAlgo    Algorithm
+		wantRebuild bool
+	}{
+		{v8_0_35, AlgoCopy, true},
+		// 8.4 runs it INSTANT when the expression and type are unchanged, but dbsafe cannot
+		// compare expressions yet, so it reports COPY (safe side).
+		{v8_4_0, AlgoCopy, true},
+	} {
+		input := Input{
+			Parsed: &parser.ParsedSQL{
+				Type:              parser.DDL,
+				RawSQL:            "ALTER TABLE gen_col_test MODIFY COLUMN total_virtual DECIMAL(12,2) AS (price * quantity) VIRTUAL AFTER id",
+				Table:             "gen_col_test",
+				DDLOp:             parser.ModifyColumn,
+				ColumnName:        "total_virtual",
+				NewColumnType:     "decimal(12,2)",
+				IsFirstAfter:      true,
+				IsGeneratedColumn: true,
+				IsGeneratedStored: false,
 			},
-		},
-		Version: v8_0_35,
-		Topo:    standaloneInfo(),
-	}
-	result := Analyze(input)
-
-	if result.Classification.Algorithm != AlgoInplace {
-		t.Errorf("MODIFY VIRTUAL col reorder: Algorithm = %q, want INPLACE", result.Classification.Algorithm)
-	}
-	if result.Classification.Lock != LockNone {
-		t.Errorf("MODIFY VIRTUAL col reorder: Lock = %q, want NONE", result.Classification.Lock)
-	}
-	if result.Classification.RebuildsTable {
-		t.Error("MODIFY VIRTUAL col reorder: RebuildsTable = true, want false")
+			Meta: &mysql.TableMetadata{
+				Database: "demo",
+				Table:    "gen_col_test",
+				Columns: []mysql.ColumnInfo{
+					{Name: "total_virtual", Type: "decimal(12,2)", Nullable: false, Position: 5},
+				},
+			},
+			Version: tc.v,
+			Topo:    standaloneInfo(),
+		}
+		c := Analyze(input).Classification
+		if c.Algorithm != tc.wantAlgo || c.RebuildsTable != tc.wantRebuild {
+			t.Errorf("%s: MODIFY VIRTUAL col reorder = %s/rebuild=%v, want %s/rebuild=%v",
+				tc.v.String(), c.Algorithm, c.RebuildsTable, tc.wantAlgo, tc.wantRebuild)
+		}
 	}
 }
 

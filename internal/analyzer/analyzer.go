@@ -232,7 +232,7 @@ func analyzeDDL(input Input, result *Result) {
 	// If the type changes, COPY is required regardless of version.
 	if input.Parsed.DDLOp == parser.ChangeColumn && input.Parsed.NewColumnType != "" {
 		if oldType := findColumnType(input.Meta.Columns, input.Parsed.OldColumnName); oldType != "" {
-			if !strings.EqualFold(strings.ReplaceAll(oldType, " ", ""), strings.ReplaceAll(input.Parsed.NewColumnType, " ", "")) {
+			if normalizeColumnType(oldType) != normalizeColumnType(input.Parsed.NewColumnType) {
 				result.Classification = DDLClassification{
 					Algorithm:     AlgoCopy,
 					Lock:          LockShared,
@@ -480,53 +480,13 @@ func analyzeDDL(input Input, result *Result) {
 		result.Warnings = append(result.Warnings, subOpWarnings...)
 	}
 
-	// For MODIFY COLUMN with FIRST/AFTER: column reorder behavior depends on column type.
-	// Generated columns have different rules than regular columns.
-	if input.Parsed.DDLOp == parser.ModifyColumn && input.Parsed.IsFirstAfter {
-		oldType := findColumnType(input.Meta.Columns, input.Parsed.ColumnName)
-		if oldType != "" {
-			newBase := strings.ToLower(strings.TrimSpace(input.Parsed.NewColumnType))
-			if strings.EqualFold(strings.ReplaceAll(oldType, " ", ""), strings.ReplaceAll(newBase, " ", "")) {
-				switch {
-				case input.Parsed.IsGeneratedStored:
-					// STORED generated column reorder requires COPY: all rows must be rewritten
-					// to move the physical column data.
-					result.Classification = DDLClassification{
-						Algorithm:     AlgoCopy,
-						Lock:          LockShared,
-						RebuildsTable: true,
-						Notes:         "STORED generated column reorder (FIRST/AFTER): COPY required. MySQL must rewrite all rows to relocate the stored values.",
-					}
-				case input.Parsed.IsGeneratedColumn:
-					// VIRTUAL generated column reorder: INPLACE, no rebuild. There is no
-					// stored data to move — only metadata changes.
-					result.Classification = DDLClassification{
-						Algorithm:     AlgoInplace,
-						Lock:          LockNone,
-						RebuildsTable: false,
-						Notes:         "VIRTUAL generated column reorder (FIRST/AFTER): INPLACE, no rebuild. No stored values to move.",
-					}
-				default:
-					// Regular column reorder — INPLACE with table rebuild, concurrent DML allowed.
-					result.Classification = DDLClassification{
-						Algorithm:     AlgoInplace,
-						Lock:          LockNone,
-						RebuildsTable: true,
-						Notes:         "Column reorder (FIRST/AFTER) with same type: INPLACE with table rebuild, concurrent DML allowed.",
-					}
-				}
-			}
-			// If types differ, the existing classification (COPY) already covers the type-change case.
-		}
-	}
-
 	// For MODIFY COLUMN: nullability change (NULL ↔ NOT NULL) with same base type → INPLACE rebuild.
-	// Checked after reorder so both can co-apply; the result is the same (INPLACE + rebuild).
+	// The FIRST/AFTER reorder rule is applied after this block (see applyColumnReorder).
 	if input.Parsed.DDLOp == parser.ModifyColumn && input.Parsed.NewColumnNullable != nil && input.Parsed.NewColumnType != "" {
 		oldType := findColumnType(input.Meta.Columns, input.Parsed.ColumnName)
 		if oldType != "" {
 			newBase := strings.ToLower(strings.TrimSpace(input.Parsed.NewColumnType))
-			sameBaseType := strings.EqualFold(strings.ReplaceAll(oldType, " ", ""), strings.ReplaceAll(newBase, " ", ""))
+			sameBaseType := normalizeColumnType(oldType) == normalizeColumnType(newBase)
 			if sameBaseType {
 				for _, col := range input.Meta.Columns {
 					if strings.EqualFold(col.Name, input.Parsed.ColumnName) {
@@ -544,6 +504,20 @@ func analyzeDDL(input Input, result *Result) {
 				}
 			}
 		}
+	}
+
+	// MODIFY/CHANGE ... FIRST/AFTER: moving a column is never INSTANT and always rebuilds
+	// (issue #65). Applied last among the column-change refinements so a cheaper type
+	// change (VARCHAR extension, ENUM append, rename) cannot hide the reorder.
+	if (input.Parsed.DDLOp == parser.ModifyColumn || input.Parsed.DDLOp == parser.ChangeColumn) && input.Parsed.IsFirstAfter {
+		p := input.Parsed
+		result.Classification = applyColumnReorder(result.Classification, parser.SubOperation{
+			Op: p.DDLOp, ColumnName: p.ColumnName, OldColumnName: p.OldColumnName,
+			NewColumnType: p.NewColumnType, NewColumnCharset: p.NewColumnCharset,
+			NewColumnCollation: p.NewColumnCollation, NewColumnBinary: p.NewColumnBinary,
+			HasAutoIncrement:  p.HasAutoIncrement,
+			IsGeneratedColumn: p.IsGeneratedColumn, IsGeneratedStored: p.IsGeneratedStored,
+		}, input.Meta)
 	}
 
 	// ADD COLUMN ... DEFAULT (UUID()) and similar: MySQL rejects the statement outright
@@ -1197,10 +1171,7 @@ func classifySubOp(subOp parser.SubOperation, meta *mysql.TableMetadata, fkCheck
 	case parser.ChangeColumn:
 		if subOp.OldColumnName != "" && subOp.NewColumnType != "" && meta != nil {
 			oldType := findColumnType(meta.Columns, subOp.OldColumnName)
-			if oldType != "" && !strings.EqualFold(
-				strings.ReplaceAll(oldType, " ", ""),
-				strings.ReplaceAll(subOp.NewColumnType, " ", ""),
-			) {
+			if oldType != "" && normalizeColumnType(oldType) != normalizeColumnType(subOp.NewColumnType) {
 				cls = DDLClassification{Algorithm: AlgoCopy, Lock: LockShared, RebuildsTable: true,
 					Notes: "Data type change requires COPY algorithm."}
 				warnings = append(warnings, fmt.Sprintf(
@@ -1262,7 +1233,129 @@ func classifySubOp(subOp parser.SubOperation, meta *mysql.TableMetadata, fkCheck
 		}
 	}
 
+	if (subOp.Op == parser.ModifyColumn || subOp.Op == parser.ChangeColumn) && subOp.IsFirstAfter {
+		cls = applyColumnReorder(cls, subOp, meta)
+	}
+
 	return cls, warnings
+}
+
+// applyColumnReorder returns the classification for a MODIFY/CHANGE that moves a column
+// with FIRST/AFTER, starting from the classification of the column change itself.
+// Verified on MySQL 8.0.28, 8.0.29, 8.0.46 and 8.4.13 (InnoDB TABLE_ID changes):
+//   - regular column: never INSTANT (ERROR 1845). INPLACE with a table rebuild when the
+//     column provably keeps its type, character set, collation and AUTO_INCREMENT (or the
+//     type change is itself INPLACE: VARCHAR extension, ENUM append, NULL/NOT NULL); COPY
+//     otherwise. A text column whose definition omits COLLATE takes the table default
+//     collation, so it is only "unchanged" when it already uses that collation;
+//   - generated column (VIRTUAL or STORED): reported as COPY. That is exact on 8.0; 8.4 can
+//     run an unchanged definition INSTANT (VIRTUAL) or INPLACE (STORED), which dbsafe cannot
+//     prove without comparing expressions (#75).
+//
+// Anything that cannot be proven from the metadata keeps COPY.
+func applyColumnReorder(c DDLClassification, subOp parser.SubOperation, meta *mysql.TableMetadata) DDLClassification {
+	copyCls := func(note string) DDLClassification {
+		return DDLClassification{Algorithm: AlgoCopy, Lock: LockShared, RebuildsTable: true, Notes: note}
+	}
+	if subOp.IsGeneratedColumn {
+		return copyCls("Generated column reorder (FIRST/AFTER): COPY. Writes blocked during the copy.")
+	}
+	col := reorderColumn(subOp, meta)
+	if !reorderKeepsColumnAttributes(subOp, col, meta) {
+		return copyCls("Column reorder that may change the character set, collation, AUTO_INCREMENT or generated status: COPY. Writes blocked during the copy.")
+	}
+	if c.Algorithm == AlgoCopy {
+		if subOp.NewColumnType == "" || normalizeColumnType(col.Type) != normalizeColumnType(subOp.NewColumnType) {
+			c.RebuildsTable = true
+			return c
+		}
+		c.Lock = LockNone
+	} else if c.Lock != LockShared && c.Lock != LockExclusive {
+		c.Lock = LockNone
+	}
+	c.Algorithm = AlgoInplace
+	c.RebuildsTable = true
+	c.Notes = "Column reorder (FIRST/AFTER): INPLACE with a table rebuild (never INSTANT). Concurrent DML allowed."
+	return c
+}
+
+// reorderColumn returns the metadata of the column being moved (the old name for CHANGE).
+func reorderColumn(subOp parser.SubOperation, meta *mysql.TableMetadata) *mysql.ColumnInfo {
+	if subOp.Op == parser.ChangeColumn {
+		return findColumnInfo(meta, subOp.OldColumnName)
+	}
+	return findColumnInfo(meta, subOp.ColumnName)
+}
+
+// reorderKeepsColumnAttributes reports whether the new definition provably keeps the
+// column's character set, collation, AUTO_INCREMENT and (regular) generated status. It does
+// not look at the type itself. A nil column (not in the metadata) is never provable.
+func reorderKeepsColumnAttributes(subOp parser.SubOperation, col *mysql.ColumnInfo, meta *mysql.TableMetadata) bool {
+	if col == nil || col.IsStoredGenerated || col.IsVirtualGenerated || subOp.HasAutoIncrement != col.IsAutoIncrement || subOp.NewColumnBinary {
+		return false
+	}
+	if col.CharacterSet == nil {
+		// Not a text column (information_schema has no charset): only an explicit
+		// CHARACTER SET / COLLATE on it could change anything.
+		return subOp.NewColumnCharset == "" && subOp.NewColumnCollation == ""
+	}
+	if subOp.NewColumnCharset != "" && !strings.EqualFold(*col.CharacterSet, subOp.NewColumnCharset) {
+		return false
+	}
+	switch {
+	case subOp.NewColumnCollation != "":
+		return col.Collation != nil && strings.EqualFold(*col.Collation, subOp.NewColumnCollation)
+	case subOp.NewColumnCharset != "":
+		// CHARACTER SET without COLLATE picks the charset's default collation: not provable.
+		return false
+	default:
+		// Neither given: the column takes the table's default charset and collation.
+		tc := tableDefaultCollation(meta.CreateTable)
+		return tc != "" && col.Collation != nil && strings.EqualFold(*col.Collation, tc)
+	}
+}
+
+// tableDefaultCollationRe matches the table-level "COLLATE=<name>" of SHOW CREATE TABLE.
+// Column-level collations are written "COLLATE <name>" (no '='), so they do not match.
+var tableDefaultCollationRe = regexp.MustCompile(`(?i)\bCOLLATE=([A-Za-z0-9_]+)`)
+
+// tableDefaultCollation returns the table's default collation from its CREATE TABLE text,
+// or "" when it is not written there. Only the table options are searched: the text after
+// the closing "\n)" of the column list and before any COMMENT= or partition clause, which
+// SHOW CREATE TABLE prints after COLLATE=. So no COMMENT text containing "COLLATE=" matches.
+func tableDefaultCollation(createTable string) string {
+	i := strings.LastIndex(createTable, "\n)")
+	if i < 0 {
+		return ""
+	}
+	opts := createTable[i:]
+	for _, stop := range []string{"COMMENT=", "\n/*!", "PARTITION BY"} {
+		if j := strings.Index(strings.ToUpper(opts), stop); j >= 0 {
+			opts = opts[:j]
+		}
+	}
+	if m := tableDefaultCollationRe.FindStringSubmatch(opts); m != nil {
+		return strings.ToLower(m[1])
+	}
+	return ""
+}
+
+// normalizeColumnType lowercases a column type and removes spaces outside quoted ENUM/SET
+// values, so "decimal(10, 2)" equals "decimal(10,2)" but 'in progress' stays different from
+// 'inprogress'.
+func normalizeColumnType(t string) string {
+	var b strings.Builder
+	inQuote := false
+	for _, r := range strings.ToLower(t) {
+		if r == '\'' {
+			inQuote = !inQuote
+		}
+		if r == ' ' && !inQuote {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // firstUnsafeDefaultFunc returns the first nondeterministic default function recorded by
@@ -1349,8 +1442,21 @@ func aggregateMultipleOps(subOps []parser.SubOperation, meta *mysql.TableMetadat
 	var subOpResults []SubOpResult
 	var allWarnings []string
 
+	// A table default charset change in the same ALTER can be inherited by a moved column
+	// that does not name its own charset/collation: the reorder cannot be proven cheap.
+	tableCharsetChanges := false
+	for _, s := range subOps {
+		if s.Op == parser.ChangeCharset || s.Op == parser.ConvertCharset || s.ChangesTableCharset {
+			tableCharsetChanges = true
+		}
+	}
+
 	for _, subOp := range subOps {
 		cls, warnings := classifySubOp(subOp, meta, fkChecksDisabled, v)
+		if tableCharsetChanges && subOp.IsFirstAfter && (subOp.Op == parser.ModifyColumn || subOp.Op == parser.ChangeColumn) {
+			cls = DDLClassification{Algorithm: AlgoCopy, Lock: LockShared, RebuildsTable: true,
+				Notes: "Column reorder together with a table charset change: COPY."}
+		}
 		subOpResults = append(subOpResults, SubOpResult{Op: subOp.Op, Classification: cls})
 		allWarnings = append(allWarnings, warnings...)
 
