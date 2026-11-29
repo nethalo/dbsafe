@@ -1677,8 +1677,10 @@ func applyVirtualColumnRules(c DDLClassification, subOps []parser.SubOperation, 
 	hasVirtualOp, hasVirtualDrop, other := false, false, ""
 	newVirtual := map[string]bool{}
 	for _, s := range subOps {
-		if s.Op == parser.AddColumn && s.HasVirtualColumn && s.ColumnName != "" {
-			newVirtual[strings.ToLower(s.ColumnName)] = true
+		if s.Op == parser.AddColumn {
+			for _, name := range s.VirtualColumnNames {
+				newVirtual[strings.ToLower(name)] = true
+			}
 		}
 	}
 	indexOnNewVirtual := false

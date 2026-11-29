@@ -115,6 +115,8 @@ type SubOperation struct {
 	OnlyGeneratedColumns bool
 	// HasVirtualColumn: ADD COLUMN where at least one added column is a VIRTUAL generated column.
 	HasVirtualColumn bool
+	// VirtualColumnNames: names of every VIRTUAL generated column added by an ADD COLUMN.
+	VirtualColumnNames []string
 
 	// NewColumnCollation: MODIFY/CHANGE COLUMN explicit COLLATE clause (lowercase), "" if none.
 	NewColumnCollation string
@@ -556,6 +558,7 @@ func extractAlterOpDetails(opt sqlparser.AlterOption) SubOperation {
 				subOp.IsGeneratedStored = true
 			} else {
 				subOp.HasVirtualColumn = true
+				subOp.VirtualColumnNames = append(subOp.VirtualColumnNames, col.Name.String())
 			}
 		}
 		// Check every column: ADD COLUMN (a INT, b JSON DEFAULT (...)) puts the

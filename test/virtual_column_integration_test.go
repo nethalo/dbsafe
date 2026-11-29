@@ -43,6 +43,7 @@ func TestIntegration_VirtualColumn_MatchesServer(t *testing.T) {
 		{"DROP COLUMN v, ADD INDEX ix_name (name)", true},
 		// An index on a new VIRTUAL column: INPLACE with LOCK=SHARED; with a VIRTUAL drop: COPY.
 		{"ADD COLUMN v2 INT AS (age * 2) VIRTUAL, ADD INDEX iv (v2)", false},
+		{"ADD COLUMN (v2 INT AS (age * 2) VIRTUAL, v3 INT AS (age * 3) VIRTUAL), ADD INDEX iv3 (v3)", false},
 		{"DROP COLUMN v, ADD COLUMN v2 INT AS (age * 2) VIRTUAL, ADD INDEX iv (v2)", true},
 	}
 	order := []analyzer.Algorithm{analyzer.AlgoInstant, analyzer.AlgoInplace, analyzer.AlgoCopy}

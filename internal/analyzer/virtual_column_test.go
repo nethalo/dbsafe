@@ -248,6 +248,12 @@ func TestVirtualColumn_IndexOnNewVirtualColumn(t *testing.T) {
 			t.Errorf("%s: LOCK=NONE must be flagged as rejected: %v", v.String(), r.Warnings)
 		}
 		checkVirtual(t, "ALTER TABLE tv DROP COLUMN g, ADD COLUMN v2 INT AS (age*2) VIRTUAL, ADD INDEX iv (v2)", v, true, vCopy)
+		// The indexed VIRTUAL column is not the first of an ADD COLUMN (...) list.
+		r = Analyze(virtualInput(t, "ALTER TABLE tv ADD COLUMN (v2 INT AS (age*2) VIRTUAL, v3 INT AS (age*3) VIRTUAL), ADD INDEX iv3 (v3)", v, false))
+		if c := r.Classification; c.Algorithm != AlgoInplace || c.Lock != LockShared {
+			t.Errorf("%s: list, index on 2nd virtual column: %s/%s, want INPLACE/SHARED", v.String(), c.Algorithm, c.Lock)
+		}
+		checkVirtual(t, "ALTER TABLE tv DROP COLUMN g, ADD COLUMN (v2 INT AS (age*2) VIRTUAL, v3 INT AS (age*3) VIRTUAL), ADD INDEX iv3 (v3)", v, true, vCopy)
 		// An index on an existing VIRTUAL column is online (measured).
 		r = Analyze(virtualInput(t, "ALTER TABLE tv ADD INDEX ig (g)", v, true))
 		if r.Classification.Lock != LockNone {
