@@ -1803,7 +1803,8 @@ const spatialRebuildWarning = "The table has a SPATIAL index: rebuilding it bloc
 
 // nullabilityChangeRebuilds reports whether a MODIFY/CHANGE keeps the base type of column
 // col but flips it between NULL and NOT NULL: MySQL then rebuilds the table INPLACE.
-// newNullable nil (no NULL/NOT NULL written) is treated as "no change".
+// newNullable nil (no NULL/NOT NULL written) is treated as "no change". That is a known
+// gap: MySQL then makes the column NULL (and rebuilds); see issue #84.
 func nullabilityChangeRebuilds(meta *mysql.TableMetadata, col, newType string, newNullable *bool) bool {
 	if meta == nil || newNullable == nil || newType == "" {
 		return false
