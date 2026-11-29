@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+- `ADD COLUMN` with a nondeterministic expression default (`DEFAULT (UUID())`, `UUID_SHORT()`, `RAND()`, `SYSDATE()`, `USER()`, `CURRENT_USER`, `SESSION_USER()`, `SYSTEM_USER()`) was reported as a runnable COPY, but MySQL rejects it with ERROR 1674 under any algorithm — even on an empty table and with binary logging off (only `binlog_format=STATEMENT` accepts it), so gh-ost and pt-osc fail too. dbsafe now flags it as DANGEROUS, drops the online-tool commands and explains the three-step rewrite. Verified on MySQL 8.0.28, 8.0.46 and 8.4.13 (#60)
+
 ## [0.6.5] - 2026-11-29
 
 ### Fixed

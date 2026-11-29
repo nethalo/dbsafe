@@ -530,6 +530,21 @@ func analyzeDDL(input Input, result *Result) {
 		}
 	}
 
+	// ADD COLUMN ... DEFAULT (UUID()) and similar: MySQL rejects the statement outright
+	// (issue #60). Flag it before risk/method are derived so DANGEROUS is preserved.
+	unsafeFn := firstUnsafeDefaultFunc(input.Parsed.SubOperations)
+	if unsafeFn != "" {
+		result.Risk = RiskDangerous
+		// The "copies the whole table" warning would contradict "MySQL rejects it": drop it.
+		kept := result.Warnings[:0]
+		for _, w := range result.Warnings {
+			if w != defaultExprWarning {
+				kept = append(kept, w)
+			}
+		}
+		result.Warnings = append(kept, unsafeDefaultWarning(unsafeFn))
+	}
+
 	// Determine risk and method based on algorithm
 	// Note: Column validation may have already set Risk to RiskDangerous, which we preserve
 	switch result.Classification.Algorithm {
@@ -648,6 +663,22 @@ func analyzeDDL(input Input, result *Result) {
 		}
 	case ExecPtOSC:
 		result.ExecutionCommand = generatePtOSCCommand(input, input.Topo.Type == topology.Galera)
+	}
+
+	// The statement cannot run as written, and gh-ost / pt-osc fail the same way on their
+	// shadow table (verified: the error also happens on an empty table). Replace the
+	// tool recommendation with the three-step rewrite.
+	if unsafeFn != "" {
+		result.Method = ExecDirect
+		result.AlternativeMethod = ""
+		result.MethodRationale = ""
+		result.ExecutionCommand = ""
+		result.AlternativeExecutionCommand = ""
+		result.Recommendation = fmt.Sprintf(
+			"Do not run this ALTER as written: MySQL rejects it because the DEFAULT uses %s. "+
+				"Rewrite it in three steps: (1) ADD COLUMN without that default, (2) backfill existing rows in chunks, "+
+				"(3) ALTER TABLE ... ALTER COLUMN ... SET DEFAULT (...).",
+			unsafeFuncDisplay(unsafeFn))
 	}
 
 	// Build an optimized copy-paste DDL for ALTER TABLE with INSTANT/INPLACE algorithm.
@@ -1018,6 +1049,39 @@ func classifySubOp(subOp parser.SubOperation, meta *mysql.TableMetadata, fkCheck
 	}
 
 	return cls, warnings
+}
+
+// firstUnsafeDefaultFunc returns the first nondeterministic default function recorded by
+// the parser on any ADD COLUMN sub-operation (single-op ALTERs also populate
+// SubOperations), or "" if there is none.
+func firstUnsafeDefaultFunc(subOps []parser.SubOperation) string {
+	for _, s := range subOps {
+		if s.Op == parser.AddColumn && s.UnsafeDefaultFunc != "" {
+			return s.UnsafeDefaultFunc
+		}
+	}
+	return ""
+}
+
+// unsafeFuncDisplay renders a parser function name (lowercase, e.g. "uuid") as "UUID()".
+func unsafeFuncDisplay(fn string) string {
+	return strings.ToUpper(fn) + "()"
+}
+
+// unsafeDefaultWarning explains why ADD COLUMN ... DEFAULT (<fn>) is rejected and how to
+// rewrite it. Behavior verified on MySQL 8.0.28, 8.0.46 and 8.4.13 (issue #60).
+func unsafeDefaultWarning(fn string) string {
+	older := ""
+	switch fn {
+	case "user", "current_user", "session_user", "system_user":
+		older = "; older 8.0 releases reject it with ERROR 3770 because they do not allow this function in a DEFAULT at all"
+	}
+	return fmt.Sprintf(
+		"DEFAULT (...) uses %s: MySQL will reject this statement with ERROR 1674 (unsafe for replication)%s. "+
+			"This happens with any ALGORITHM, even on an empty table and with binary logging off; only binlog_format=STATEMENT accepts it. "+
+			"gh-ost and pt-online-schema-change fail the same way. Instead, add the column without this default, "+
+			"backfill existing rows in chunks, then set the default with ALTER TABLE ... ALTER COLUMN ... SET DEFAULT (...), which does not touch existing rows.",
+		unsafeFuncDisplay(fn), older)
 }
 
 // defaultExprWarning explains why ADD COLUMN ... DEFAULT (expr) cannot run online.

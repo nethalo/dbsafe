@@ -1746,3 +1746,95 @@ func TestParse_DefaultExprOnlyForAddColumn(t *testing.T) {
 		}
 	}
 }
+
+// TestParse_UnsafeDefaultFunc verifies detection of nondeterministic functions in
+// ADD COLUMN expression defaults (issue #60). MySQL 8.0.28/8.0.46/8.4.13 reject
+// ADD COLUMN with these defaults (ERROR 1674; USER/CURRENT_USER give 3770 on 8.0.28)
+// under ROW/MIXED binlog format, even with log_bin=OFF. NOW(), CURRENT_TIMESTAMP,
+// UNIX_TIMESTAMP(), CURRENT_DATE, CONNECTION_ID() and DATABASE() are accepted.
+func TestParse_UnsafeDefaultFunc(t *testing.T) {
+	tests := []struct {
+		name string
+		sql  string
+		want string
+	}{
+		{"UUID", "ALTER TABLE t ADD COLUMN u VARCHAR(36) DEFAULT (UUID())", "uuid"},
+		{"uuid lowercase", "alter table t add column u varchar(36) default (uuid())", "uuid"},
+		{"Uuid mixed case", "ALTER TABLE t ADD COLUMN u VARCHAR(36) DEFAULT (Uuid())", "uuid"},
+		{"UUID_SHORT", "ALTER TABLE t ADD COLUMN u BIGINT UNSIGNED DEFAULT (UUID_SHORT())", "uuid_short"},
+		{"UUID nested in UUID_TO_BIN", "ALTER TABLE t ADD COLUMN u BINARY(16) DEFAULT (UUID_TO_BIN(UUID()))", "uuid"},
+		{"UUID nested in CONCAT", "ALTER TABLE t ADD COLUMN u VARCHAR(64) DEFAULT (CONCAT('x', UUID()))", "uuid"},
+		{"RAND", "ALTER TABLE t ADD COLUMN r DOUBLE DEFAULT (RAND())", "rand"},
+		{"RAND in arithmetic", "ALTER TABLE t ADD COLUMN r INT DEFAULT (FLOOR(RAND()*10))", "rand"},
+		{"SYSDATE", "ALTER TABLE t ADD COLUMN d DATETIME DEFAULT (SYSDATE())", "sysdate"},
+		{"USER", "ALTER TABLE t ADD COLUMN w VARCHAR(64) DEFAULT (USER())", "user"},
+		{"CURRENT_USER with parens", "ALTER TABLE t ADD COLUMN w VARCHAR(64) DEFAULT (CURRENT_USER())", "current_user"},
+		{"CURRENT_USER without parens", "ALTER TABLE t ADD COLUMN w VARCHAR(64) DEFAULT (CURRENT_USER)", "current_user"},
+		{"SESSION_USER", "ALTER TABLE t ADD COLUMN w VARCHAR(64) DEFAULT (SESSION_USER())", "session_user"},
+		{"SYSTEM_USER", "ALTER TABLE t ADD COLUMN w VARCHAR(64) DEFAULT (SYSTEM_USER())", "system_user"},
+		{"second column of a list", "ALTER TABLE t ADD COLUMN (x INT, u VARCHAR(36) DEFAULT (UUID()))", "uuid"},
+		{"with trailing ALGORITHM", "ALTER TABLE t ADD COLUMN u VARCHAR(36) DEFAULT (UUID()), ALGORITHM=COPY", "uuid"},
+		{"NOW is fine", "ALTER TABLE t ADD COLUMN d DATETIME DEFAULT (NOW())", ""},
+		{"CURRENT_TIMESTAMP is fine", "ALTER TABLE t ADD COLUMN d DATETIME DEFAULT (CURRENT_TIMESTAMP)", ""},
+		{"UNIX_TIMESTAMP is fine", "ALTER TABLE t ADD COLUMN d BIGINT DEFAULT (UNIX_TIMESTAMP())", ""},
+		{"CURRENT_DATE is fine", "ALTER TABLE t ADD COLUMN d DATE DEFAULT (CURRENT_DATE)", ""},
+		{"CONNECTION_ID is fine", "ALTER TABLE t ADD COLUMN c BIGINT DEFAULT (CONNECTION_ID())", ""},
+		{"DATABASE is fine", "ALTER TABLE t ADD COLUMN c VARCHAR(64) DEFAULT (DATABASE())", ""},
+		{"JSON_OBJECT is fine", "ALTER TABLE t ADD COLUMN j JSON DEFAULT (JSON_OBJECT())", ""},
+		{"string mentioning rand() is fine", "ALTER TABLE t ADD COLUMN c VARCHAR(16) DEFAULT ('rand()')", ""},
+		{"column named uuid, literal default", "ALTER TABLE t ADD COLUMN uuid VARCHAR(36) DEFAULT 'x'", ""},
+		{"no default", "ALTER TABLE t ADD COLUMN u VARCHAR(36)", ""},
+		{"generated column using RAND-free expr", "ALTER TABLE t ADD COLUMN v INT AS (a+1) VIRTUAL", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := Parse(tt.sql)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if result.DDLOp != AddColumn {
+				t.Fatalf("DDLOp = %q, want %q", result.DDLOp, AddColumn)
+			}
+			if len(result.SubOperations) != 1 {
+				t.Fatalf("SubOperations len = %d, want 1", len(result.SubOperations))
+			}
+			if got := result.SubOperations[0].UnsafeDefaultFunc; got != tt.want {
+				t.Errorf("UnsafeDefaultFunc = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestParse_UnsafeDefaultFunc_MultipleOps verifies the function is recorded on the
+// sub-operation that carries it, and that existing-column default changes (which
+// MySQL accepts) are not flagged.
+func TestParse_UnsafeDefaultFunc_MultipleOps(t *testing.T) {
+	result, err := Parse("ALTER TABLE t ADD COLUMN x INT, ADD COLUMN u VARCHAR(36) DEFAULT (UUID())")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(result.SubOperations) != 2 {
+		t.Fatalf("SubOperations len = %d, want 2", len(result.SubOperations))
+	}
+	if got := result.SubOperations[0].UnsafeDefaultFunc; got != "" {
+		t.Errorf("SubOperations[0].UnsafeDefaultFunc = %q, want empty", got)
+	}
+	if got := result.SubOperations[1].UnsafeDefaultFunc; got != "uuid" {
+		t.Errorf("SubOperations[1].UnsafeDefaultFunc = %q, want uuid", got)
+	}
+
+	for _, sql := range []string{
+		"ALTER TABLE t ALTER COLUMN a SET DEFAULT (FLOOR(RAND()*10))",
+		"ALTER TABLE t MODIFY COLUMN u VARCHAR(36) DEFAULT (UUID())",
+	} {
+		r, err := Parse(sql)
+		if err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		for i, s := range r.SubOperations {
+			if s.UnsafeDefaultFunc != "" {
+				t.Errorf("%s: SubOperations[%d].UnsafeDefaultFunc = %q, want empty", sql, i, s.UnsafeDefaultFunc)
+			}
+		}
+	}
+}

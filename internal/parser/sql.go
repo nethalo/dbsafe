@@ -102,6 +102,7 @@ type SubOperation struct {
 	HasAutoIncrement  bool     // ADD COLUMN ... AUTO_INCREMENT
 	HasNotNull        bool     // ADD COLUMN ... NOT NULL
 	HasDefaultExpr    bool     // ADD COLUMN ... DEFAULT (expr) on any added column
+	UnsafeDefaultFunc string   // ADD COLUMN ... DEFAULT (expr) calling a nondeterministic function MySQL rejects (lowercase name, e.g. "uuid"); "" if none
 	IsGeneratedStored bool     // ADD/MODIFY ... AS (...) STORED
 	IsGeneratedColumn bool     // ADD/MODIFY ... AS (...) expression
 	NewEngine         string   // ENGINE=<name>
@@ -420,6 +421,45 @@ func hasDefaultExpr(col *sqlparser.ColumnDefinition) bool {
 		col.Type.Options.Default != nil && !col.Type.Options.DefaultLiteral
 }
 
+// unsafeDefaultFuncs are the functions that make MySQL reject ADD COLUMN ... DEFAULT (expr)
+// with ERROR 1674 ("Statement is unsafe because it uses a system function that may return
+// a different value on the replica") under ROW/MIXED binlog format, even with log_bin=OFF.
+// Verified on 8.0.28, 8.0.46 and 8.4.13 (issue #60). NOW(), CURRENT_TIMESTAMP,
+// UNIX_TIMESTAMP(), CURRENT_DATE, CONNECTION_ID() and DATABASE() are accepted.
+var unsafeDefaultFuncs = map[string]bool{
+	"uuid": true, "uuid_short": true, "rand": true, "sysdate": true,
+	"user": true, "current_user": true, "session_user": true, "system_user": true,
+}
+
+// unsafeDefaultFunc returns the lowercase name of the first nondeterministic function
+// MySQL rejects in an ADD COLUMN default expression, or "" if there is none. It walks
+// the parsed expression, so a string literal such as 'rand()' never matches.
+func unsafeDefaultFunc(expr sqlparser.Expr) string {
+	if expr == nil {
+		return ""
+	}
+	found := ""
+	// The visitor never returns an error, so Walk cannot fail here.
+	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+		if found != "" {
+			return false, nil
+		}
+		var name string
+		switch n := node.(type) {
+		case *sqlparser.FuncExpr:
+			name = n.Name.Lowered()
+		case *sqlparser.CurTimeFuncExpr: // SYSDATE is parsed with NOW() and friends
+			name = n.Name.Lowered()
+		}
+		if unsafeDefaultFuncs[name] {
+			found = name
+			return false, nil
+		}
+		return true, nil
+	}, expr)
+	return found
+}
+
 // extractAlterOpDetails classifies a single ALTER TABLE option and extracts all
 // per-op metadata into a SubOperation. Used for both multi-op and single-op paths.
 func extractAlterOpDetails(opt sqlparser.AlterOption) SubOperation {
@@ -453,6 +493,9 @@ func extractAlterOpDetails(opt sqlparser.AlterOption) SubOperation {
 		for _, col := range o.Columns {
 			if hasDefaultExpr(col) {
 				subOp.HasDefaultExpr = true
+				if fn := unsafeDefaultFunc(col.Type.Options.Default); fn != "" && subOp.UnsafeDefaultFunc == "" {
+					subOp.UnsafeDefaultFunc = fn
+				}
 			}
 		}
 
