@@ -714,7 +714,7 @@ func stripAlgorithmLockClauses(sql string) string {
 	return strings.TrimSpace(sql)
 }
 
-// buildOptimizedDDL appends ALGORITHM and LOCK hints to an ALTER TABLE statement so the user
+// buildOptimizedDDL appends an ALGORITHM hint (plus LOCK for INPLACE) to an ALTER TABLE statement so the user
 // can copy-paste it directly. Returns empty string for COPY or DEPENDS (no improvement possible).
 func buildOptimizedDDL(rawSQL string, c DDLClassification) string {
 	if c.Algorithm != AlgoInstant && c.Algorithm != AlgoInplace {

@@ -279,7 +279,7 @@ func (r *TextRenderer) renderRollback(result *analyzer.Result, width int) {
 
 func (r *TextRenderer) renderOptimizedDDL(result *analyzer.Result, width int) {
 	title := TitleStyle.Render("Suggested DDL")
-	note := MutedText.Render("Ready to run with explicit ALGORITHM and LOCK hints:")
+	note := MutedText.Render("Ready to run with an explicit ALGORITHM hint (and LOCK, for INPLACE):")
 	content := title + "\n" + note + "\n\n" + CodeStyle.Render(result.OptimizedDDL)
 	box := BoxStyle.Width(width).Render(content)
 	fmt.Fprintln(r.w, box)

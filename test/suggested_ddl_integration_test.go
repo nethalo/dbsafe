@@ -43,8 +43,10 @@ func TestIntegration_SuggestedDDL_RunsOnServer(t *testing.T) {
 				defer cleanupTestTable(db, table)
 
 				result := analyzeOnServer(t, db, version, table, fmt.Sprintf("ALTER TABLE %s %s", table, spec))
+				// Every spec here is INSTANT or INPLACE on these servers, so a missing
+				// suggestion means a misclassification: fail rather than skip.
 				if result.OptimizedDDL == "" {
-					t.Skipf("no suggested DDL (%s)", result.Classification.Algorithm)
+					t.Fatalf("no suggested DDL: dbsafe classified it as %s", result.Classification.Algorithm)
 				}
 				if result.Classification.Algorithm == analyzer.AlgoInstant && strings.Contains(result.OptimizedDDL, "LOCK=") {
 					t.Errorf("INSTANT suggestion carries a LOCK clause: %q", result.OptimizedDDL)
