@@ -688,8 +688,12 @@ func analyzeDDL(input Input, result *Result) {
 	// Warn when an explicit ALGORITHM=/LOCK= request conflicts with what the operation supports.
 	checkRequestedAlgorithmLock(input.Parsed, result)
 
-	// Generate rollback SQL
-	generateDDLRollback(input, result)
+	// Generate rollback SQL — not for a statement MySQL rejects: there is nothing to undo.
+	if result.Method != ExecRewrite {
+		generateDDLRollback(input, result)
+	} else {
+		result.RollbackNotes = "Nothing to roll back: MySQL rejects this statement, so it makes no change."
+	}
 }
 
 // Regexes to strip explicit ALGORITHM=/LOCK= clauses from an ALTER TABLE statement.
@@ -1500,7 +1504,7 @@ func applyAuroraWarnings(input Input, result *Result) {
 func applyGaleraWarnings(input Input, result *Result) {
 	// DDL: warn about TOI impact
 	if result.StatementType == parser.DDL && input.Topo.GaleraOSUMethod == "TOI" {
-		if result.Classification.Algorithm != AlgoInstant {
+		if result.Classification.Algorithm != AlgoInstant && result.Method != ExecRewrite {
 			result.ClusterWarnings = append(result.ClusterWarnings, fmt.Sprintf(
 				"TOI will execute this DDL on ALL %d nodes simultaneously. Consider RSU for large operations: SET wsrep_OSU_method=RSU; then run ALTER on each node individually.",
 				input.Topo.GaleraClusterSize,
@@ -1830,6 +1834,10 @@ END WHILE;
 // or nil if no significant extra space is required (INSTANT algorithm or table < 100 MB).
 // Must be called after applyTopologyWarnings so that the final Method is reflected.
 func estimateDiskSpace(input Input, result *Result) *DiskSpaceEstimate {
+	// MySQL rejects the statement (issue #60): no copy will ever be made.
+	if result.Method == ExecRewrite {
+		return nil
+	}
 	const threshold = 100 * 1024 * 1024 // 100 MB
 
 	// INSTANT algorithm needs no extra disk space

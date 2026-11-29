@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nethalo/dbsafe/internal/parser"
+	"github.com/nethalo/dbsafe/internal/topology"
 )
 
 const unsafeDefaultMarker = "MySQL will reject this statement with ERROR"
@@ -65,10 +66,37 @@ func TestUnsafeDefault_WarnsAndRequiresRewrite(t *testing.T) {
 			if hasWarning(r, "copies the whole table") {
 				t.Errorf("Warnings still include the contradictory COPY warning: %v", r.Warnings)
 			}
+			if r.DiskEstimate != nil {
+				t.Errorf("DiskEstimate = %+v, want nil: no copy is made for a rejected statement", r.DiskEstimate)
+			}
+			if r.RollbackSQL != "" || !strings.HasPrefix(r.RollbackNotes, "Nothing to roll back") {
+				t.Errorf("Rollback = %q / %q, want no SQL and a 'Nothing to roll back' note", r.RollbackSQL, r.RollbackNotes)
+			}
 			if !strings.HasPrefix(r.Recommendation, "Do not run this ALTER as written") {
 				t.Errorf("Recommendation = %q, want it to say not to run the ALTER", r.Recommendation)
 			}
 		})
+	}
+}
+
+// On Galera with TOI, no "run it node by node with RSU" advice for a rejected statement.
+func TestUnsafeDefault_NoGaleraRSUAdvice(t *testing.T) {
+	parsed, err := parser.Parse("ALTER TABLE test ADD COLUMN u VARCHAR(36) DEFAULT (UUID())")
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := ddlInput(parsed.DDLOp, v8_0_35, 2<<30, topology.Galera)
+	input.Parsed = parsed
+	input.Topo.GaleraOSUMethod = "TOI"
+	input.Topo.GaleraClusterSize = 3
+	r := Analyze(input)
+	for _, w := range r.ClusterWarnings {
+		if strings.Contains(w, "RSU") {
+			t.Errorf("ClusterWarnings suggest RSU for a rejected statement: %q", w)
+		}
+	}
+	if r.Method != ExecRewrite || r.ExecutionCommand != "" {
+		t.Errorf("Method=%s cmd=%q, want REWRITE_REQUIRED and no command", r.Method, r.ExecutionCommand)
 	}
 }
 

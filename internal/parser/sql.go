@@ -453,8 +453,10 @@ func DefaultFuncDisallowed(name string) bool {
 
 // unsafeDefaultFunc returns the lowercase name of the first function MySQL rejects in an
 // ADD COLUMN default expression, or "" if there is none. It walks the parsed expression,
-// so a string literal such as 'rand()' never matches, and it ignores schema-qualified
-// calls such as mydb.rand(), which are stored functions, not the built-ins.
+// so a string literal such as 'rand()' never matches. Schema-qualified calls such as
+// mydb.rand() are stored functions, not these built-ins, so they are not reported here;
+// MySQL rejects stored functions in a DEFAULT for its own reason, which dbsafe does not
+// detect (it cannot tell an unqualified stored function from a built-in).
 func unsafeDefaultFunc(expr sqlparser.Expr) string {
 	if expr == nil {
 		return ""
