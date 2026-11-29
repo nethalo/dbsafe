@@ -40,14 +40,14 @@ func TestCompoundInstantFallback_Rebuild(t *testing.T) {
 		{"ALTER TABLE test ADD COLUMN n INT, ADD INDEX ix2 (id)", AlgoInplace, true},
 		{"ALTER TABLE test ADD COLUMN n INT, ADD COLUMN m INT, ADD INDEX ix2 (id)", AlgoInplace, true},
 		{"ALTER TABLE test ADD COLUMN n INT, DROP INDEX idx_x", AlgoInplace, true},
-		{"ALTER TABLE test DROP COLUMN existing_col, ADD INDEX ix2 (id)", AlgoInplace, true},
+		// (DROP COLUMN next to ADD INDEX is in virtual_column_test.go: this table has a
+		// VIRTUAL column, which makes it COPY on 8.0, #73.)
 		{"ALTER TABLE test ADD COLUMN n INT, ALTER COLUMN existing_col SET DEFAULT 'x', ADD INDEX ix2 (id)", AlgoInplace, true},
 		{"ALTER TABLE test ADD COLUMN n INT, RENAME INDEX idx_x TO idx_y", AlgoInplace, true},
-		// One ADD COLUMN (...) with several columns: a regular column anywhere in the list
-		// rebuilds. (MySQL actually needs COPY when virtual and regular columns are mixed
-		// with another action; that algorithm gap is #73.)
-		{"ALTER TABLE test ADD COLUMN (v INT AS (id*2) VIRTUAL, n INT), ADD INDEX ix2 (id)", AlgoInplace, true},
-		{"ALTER TABLE test ADD COLUMN (n INT, v INT AS (id*2) VIRTUAL), ADD INDEX ix2 (id)", AlgoInplace, true},
+		// One ADD COLUMN (...) mixing virtual and regular columns next to another action:
+		// COPY (measured, #73).
+		{"ALTER TABLE test ADD COLUMN (v INT AS (id*2) VIRTUAL, n INT), ADD INDEX ix2 (id)", AlgoCopy, true},
+		{"ALTER TABLE test ADD COLUMN (n INT, v INT AS (id*2) VIRTUAL), ADD INDEX ix2 (id)", AlgoCopy, true},
 		{"alter table test add column (`v` int as (id*2) virtual, `v3` int as (id*3) virtual), add index ix2 (id)", AlgoInplace, false},
 		// A STORED generated column anywhere in the list copies the table.
 		{"ALTER TABLE test ADD COLUMN (v INT AS (id*2) VIRTUAL, s INT AS (id*3) STORED), ADD INDEX ix2 (id)", AlgoCopy, true},
