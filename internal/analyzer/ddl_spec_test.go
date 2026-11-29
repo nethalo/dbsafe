@@ -581,8 +581,8 @@ func TestSpec_5_1a_AddForeignKey_ChecksOn_IsCopy(t *testing.T) {
 	if result.Classification.Lock != LockShared {
 		t.Errorf("ADD FK checks=ON: Lock = %q, want SHARED", result.Classification.Lock)
 	}
-	if result.Classification.RebuildsTable {
-		t.Error("ADD FK checks=ON: RebuildsTable = true, want false")
+	if !result.Classification.RebuildsTable {
+		t.Error("ADD FK checks=ON: RebuildsTable = false, want true (COPY builds a new table)")
 	}
 	if len(result.Warnings) == 0 {
 		t.Error("ADD FK checks=ON: expected a warning about foreign_key_checks, got none")

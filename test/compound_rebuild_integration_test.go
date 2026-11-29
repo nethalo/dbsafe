@@ -6,6 +6,7 @@ package test
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/nethalo/dbsafe/internal/analyzer"
@@ -25,8 +26,12 @@ func TestIntegration_CompoundRebuild_MatchesServer(t *testing.T) {
 		{"ADD COLUMN n INT, ADD COLUMN m INT, ADD INDEX ix_age (age)", true},
 		{"ADD COLUMN n INT, DROP INDEX idx_email", true},
 		{"DROP COLUMN age, ADD INDEX ix_name (name)", true},
-		{"ADD COLUMN v INT AS (age * 2) VIRTUAL, ADD INDEX ix_name (name)", false},
+		{"ADD COLUMN v2 INT AS (age * 2) VIRTUAL, ADD INDEX ix_name (name)", false},
 		{"ALTER COLUMN age SET DEFAULT 5, ADD INDEX ix_name (name)", false},
+		{"MODIFY COLUMN status ENUM('active', 'inactive', 'archived') DEFAULT 'active', ADD INDEX ix_name (name)", false},
+		// v is a VIRTUAL generated column added before each case: exercises IsVirtualGenerated
+		// read from information_schema.COLUMNS.EXTRA.
+		{"DROP COLUMN v, ADD INDEX ix_name (name)", false},
 	}
 	forEachServer(t, func(t *testing.T, db *sql.DB, version mysql.ServerVersion) {
 		const table = "compound_rebuild_test"
@@ -37,6 +42,13 @@ func TestIntegration_CompoundRebuild_MatchesServer(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer cleanupTestTable(db, table)
+				// Only the virtual-drop case gets a virtual column: on MySQL 8.0 a table with
+				// virtual columns changes other compound ALTERs (they need COPY, see #73).
+				if strings.HasPrefix(tc.spec, "DROP COLUMN v,") {
+					if _, err := db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN v INT AS (CHAR_LENGTH(name)) VIRTUAL", table)); err != nil {
+						t.Fatal(err)
+					}
+				}
 
 				stmt := fmt.Sprintf("ALTER TABLE %s %s", table, tc.spec)
 				result := analyzeOnServer(t, db, version, table, stmt)

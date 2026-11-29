@@ -321,7 +321,7 @@ func analyzeDDL(input Input, result *Result) {
 		result.Classification = DDLClassification{
 			Algorithm:     AlgoCopy,
 			Lock:          LockShared,
-			RebuildsTable: false,
+			RebuildsTable: true, // COPY always builds a new table
 			Notes:         "ADD FOREIGN KEY with foreign_key_checks=ON requires COPY algorithm. MySQL must validate all existing rows against the constraint. Set foreign_key_checks=OFF before the ALTER to use INPLACE.",
 		}
 		result.Warnings = append(result.Warnings,
@@ -423,6 +423,18 @@ func analyzeDDL(input Input, result *Result) {
 					Lock:          LockNone,
 					RebuildsTable: true,
 					Notes:         "DROP STORED generated column: INPLACE with table rebuild. MySQL rewrites all rows to remove the stored values. Concurrent DML allowed.",
+				}
+				break
+			}
+			// VIRTUAL generated column: nothing is stored, so where DROP COLUMN is not INSTANT
+			// (before 8.0.29) it runs INPLACE without a rebuild (verified on 8.0.28).
+			if strings.EqualFold(col.Name, input.Parsed.ColumnName) && col.IsVirtualGenerated &&
+				result.Classification.Algorithm != AlgoInstant {
+				result.Classification = DDLClassification{
+					Algorithm:     AlgoInplace,
+					Lock:          LockNone,
+					RebuildsTable: false,
+					Notes:         "DROP VIRTUAL generated column: INPLACE, metadata-only (no stored values to remove).",
 				}
 				break
 			}
@@ -1155,6 +1167,12 @@ func classifySubOp(subOp parser.SubOperation, meta *mysql.TableMetadata, fkCheck
 						Notes: "DROP STORED generated column: INPLACE with table rebuild."}
 					break
 				}
+				// VIRTUAL generated column: no stored values, no rebuild where not INSTANT.
+				if strings.EqualFold(col.Name, subOp.ColumnName) && col.IsVirtualGenerated && cls.Algorithm != AlgoInstant {
+					cls = DDLClassification{Algorithm: AlgoInplace, Lock: LockNone, RebuildsTable: false,
+						Notes: "DROP VIRTUAL generated column: INPLACE, metadata-only."}
+					break
+				}
 			}
 			// Indexed column: downgrade INSTANT to INPLACE + rebuild.
 			if cls.Algorithm == AlgoInstant {
@@ -1232,7 +1250,7 @@ func classifySubOp(subOp parser.SubOperation, meta *mysql.TableMetadata, fkCheck
 
 	case parser.AddForeignKey:
 		if !fkChecksDisabled {
-			cls = DDLClassification{Algorithm: AlgoCopy, Lock: LockShared, RebuildsTable: false,
+			cls = DDLClassification{Algorithm: AlgoCopy, Lock: LockShared, RebuildsTable: true,
 				Notes: "ADD FOREIGN KEY with foreign_key_checks=ON requires COPY."}
 			warnings = append(warnings, "foreign_key_checks=ON: COPY algorithm required for ADD FOREIGN KEY.")
 		}
@@ -1350,8 +1368,7 @@ func aggregateMultipleOps(subOps []parser.SubOperation, meta *mysql.TableMetadat
 	// INSTANT only applies when every operation supports it (issue #63). When the statement
 	// runs INPLACE, an INSTANT ADD/DROP of a regular column falls back to INPLACE with a table
 	// rebuild; other INSTANT operations (defaults, renames, ENUM append, virtual columns) do
-	// not rebuild. (A COPY statement already rebuilds.) Verified on 8.0.28, 8.0.29, 8.0.46
-	// and 8.4.13.
+	// not rebuild. Verified on 8.0.28, 8.0.29, 8.0.46 and 8.4.13.
 	if combined.Algorithm == AlgoInplace {
 		for i := range subOpResults {
 			c := &subOpResults[i].Classification
@@ -1362,6 +1379,11 @@ func aggregateMultipleOps(subOps []parser.SubOperation, meta *mysql.TableMetadat
 				combined.RebuildsTable = true
 			}
 		}
+	}
+
+	// COPY always builds a new table, whatever each sub-operation reported.
+	if combined.Algorithm == AlgoCopy {
+		combined.RebuildsTable = true
 	}
 
 	combined.Notes = "Combined algorithm and lock derived from the most restrictive sub-operation."

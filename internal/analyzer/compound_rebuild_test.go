@@ -45,6 +45,8 @@ func TestCompoundInstantFallback_Rebuild(t *testing.T) {
 		// INSTANT operations that do not rebuild when they fall back to INPLACE.
 		{"ALTER TABLE test ADD COLUMN v INT AS (id*2) VIRTUAL, ADD INDEX ix2 (id)", AlgoInplace, false},
 		{"ALTER TABLE test DROP COLUMN g, ADD INDEX ix2 (id)", AlgoInplace, false},
+		// Alone on 8.0.28 (where DROP COLUMN is not INSTANT) a virtual drop does not rebuild.
+		{"ALTER TABLE test DROP COLUMN g", AlgoInstant, false},
 		{"ALTER TABLE test ALTER COLUMN existing_col SET DEFAULT 'x', ADD INDEX ix2 (id)", AlgoInplace, false},
 		// All INSTANT: stays INSTANT, no rebuild.
 		{"ALTER TABLE test ADD COLUMN n INT, ADD COLUMN m INT", AlgoInstant, false},
@@ -75,10 +77,42 @@ func TestCompoundInstantFallback_SubOpResults(t *testing.T) {
 	}
 }
 
+// A COPY statement always rebuilds, even when the sub-operation that forces COPY did not
+// mark a rebuild (ADD FOREIGN KEY with foreign_key_checks=ON).
+func TestCompound_CopyAlwaysRebuilds(t *testing.T) {
+	for _, sql := range []string{
+		"ALTER TABLE test ADD CONSTRAINT fk1 FOREIGN KEY (id) REFERENCES p(id)",
+		"ALTER TABLE test ADD COLUMN n INT, ADD CONSTRAINT fk1 FOREIGN KEY (id) REFERENCES p(id)",
+	} {
+		r := Analyze(compoundInput(t, sql, v8_0_35))
+		if r.Classification.Algorithm != AlgoCopy || !r.Classification.RebuildsTable {
+			t.Errorf("%s: %s/rebuild=%v, want COPY/rebuild=true", sql, r.Classification.Algorithm, r.Classification.RebuildsTable)
+		}
+	}
+}
+
 // Stronger classifications are not lowered by the fallback rule.
 func TestCompoundInstantFallback_DoesNotLowerCopy(t *testing.T) {
 	r := Analyze(compoundInput(t, "ALTER TABLE test ADD COLUMN n INT, ADD COLUMN j JSON DEFAULT (JSON_OBJECT()), ADD INDEX ix2 (id)", v8_0_35))
 	if r.Classification.Algorithm != AlgoCopy || !r.Classification.RebuildsTable {
 		t.Errorf("Classification = %s/rebuild=%v, want COPY/rebuild=true", r.Classification.Algorithm, r.Classification.RebuildsTable)
+	}
+}
+
+// On 8.0.12-8.0.28 DROP COLUMN is not INSTANT, but dropping a VIRTUAL generated column
+// stores nothing and does not rebuild (verified on 8.0.28), alone or in a compound ALTER.
+func TestDropVirtualColumn_NoRebuildOn8028(t *testing.T) {
+	for _, sql := range []string{
+		"ALTER TABLE test DROP COLUMN g",
+		"ALTER TABLE test DROP COLUMN g, ADD INDEX ix2 (id)",
+	} {
+		r := Analyze(compoundInput(t, sql, v8_0_28))
+		if r.Classification.RebuildsTable {
+			t.Errorf("%s: RebuildsTable = true, want false (%s)", sql, r.Classification.Algorithm)
+		}
+	}
+	r := Analyze(compoundInput(t, "ALTER TABLE test DROP COLUMN existing_col", v8_0_28))
+	if !r.Classification.RebuildsTable {
+		t.Error("regular DROP COLUMN on 8.0.28: RebuildsTable = false, want true")
 	}
 }
